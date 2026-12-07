@@ -3,11 +3,11 @@
 Fixed cli.py for the pedestrians_scenarios module.
 This should replace the content in pedestrians_scenarios/scenarios/cli.py
 """
-
+import inspect
 from pathlib import Path
 
 # Updated imports - use relative imports since enhanced_dataset_generator is in same directory
-from .free_drive_front_cam_v2 import (
+from .free_drive_front_cam_v2_revision import (
     FreeDriveFrontCamScenario,
     generate_dataset_batch_sequential
 )
@@ -25,7 +25,7 @@ def add_common_subcommand_args(parser):
 def scenarios_generate_command(**kwargs):
     """Command line interface for generating scenarios - FIXED VERSION"""
     scenario_type = kwargs.get("type")
-    if scenario_type != "free_drive_front_cam_v2":
+    if scenario_type != "free_drive_front_cam_v2_revision":
         raise SystemExit(f"Unknown scenario type: {scenario_type}")
 
     # Check if we're in dataset mode
@@ -46,7 +46,7 @@ def scenarios_generate_command(**kwargs):
                 "rainy_sunset",
                 "night_clear",
                 "night_rainy",
-                "night_foggy"
+                "night_foggy",
                 "wet_noon",
                 "dawn"
             ]
@@ -74,7 +74,7 @@ def scenarios_generate_command(**kwargs):
         print(f"{'=' * 80}\n")
 
         # Confirm with user for large datasets
-        if total_videos > 50:
+        if total_videos > 50 and not kwargs.get("yes", False):
             response = input(f"This will generate {total_videos} videos. Continue? (y/n): ")
             if response.lower() != 'y':
                 print("[CLI] Dataset generation cancelled.")
@@ -96,7 +96,17 @@ def scenarios_generate_command(**kwargs):
             tm_port=kwargs.get("tm_port", 8000),
             enable_lidar=kwargs.get("enable_lidar", False),
             enable_dvs=kwargs.get("enable_dvs", False),
-            enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False)
+            enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False),
+            # ----- forwarded to the scenario via **scenario_kwargs -----
+            crossing_ratio=kwargs.get("crossing_ratio", 0.5),
+            num_pedestrians=kwargs.get("num_pedestrians", None),
+            enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
+            enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
+            enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
+            enable_layer4_groups=bool(kwargs.get("layer4", 1)),
+            # ----- ablation reproducibility (seed + fixed town) -----
+            ablation_seed=kwargs.get("seed", None),
+            ablation_town=(kwargs.get("town") if kwargs.get("town") not in (None, "RANDOM") else None),
         )
 
         print(f"\n[CLI] Dataset generation complete!")
@@ -145,26 +155,77 @@ def scenarios_generate_command(**kwargs):
                 tm_port=kwargs["tm_port"],
                 enable_lidar=kwargs.get("enable_lidar", True),
                 enable_dvs=kwargs.get("enable_dvs", True),
-                enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False)
+                enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False),
+                # ----- forwarded to the scenario via **scenario_kwargs -----
+                crossing_ratio=kwargs.get("crossing_ratio", 0.5),
+                num_pedestrians=kwargs.get("num_pedestrians", None),
+                enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
+                enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
+                enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
+                enable_layer4_groups=bool(kwargs.get("layer4", 1)),
             )
 
             print(f"\n[scenarios] Batch complete!")
             print(
                 f"[scenarios] Generated {summary['total_successful']} videos across {len(weather_conditions)} weather conditions")
 
-        else:
-            # Single video generation
-            kwargs.setdefault('num_other_vehicles', None)
-            kwargs.setdefault('sudden_crossing_ratio', 0.3)
-            kwargs.setdefault('jaywalking_ratio', 0.2)
-            kwargs.setdefault('distracted_ped_ratio', 0.1)
-            kwargs.setdefault('randomize_everything', True)
 
-            scenario = FreeDriveFrontCamScenario(**kwargs)
+        else:
+
+            # Single video generation.
+
+            # kwargs carries CLI-only keys (type, loglevel, num_videos,
+
+            # videos_per_weather, weather_conditions, dataset_mode, towns) that
+
+            # the scenario constructor does not accept, and the layer gates need
+
+            # remapping (layer1 -> enable_layer1_allocation). Build a filtered
+
+            # kwargs dict so no unexpected keyword reaches __init__.
+
+            ctor_params = set(
+
+                inspect.signature(FreeDriveFrontCamScenario.__init__).parameters
+
+            ) - {"self"}
+
+            ctor_kwargs = {k: v for k, v in kwargs.items() if k in ctor_params}
+
+            # Map the four-layer gate flags (int 0/1 -> bool).
+
+            ctor_kwargs["enable_layer1_allocation"] = bool(kwargs.get("layer1", 1))
+
+            ctor_kwargs["enable_layer2_behavior"] = bool(kwargs.get("layer2", 1))
+
+            ctor_kwargs["enable_layer3_jaywalkers"] = bool(kwargs.get("layer3", 1))
+
+            ctor_kwargs["enable_layer4_groups"] = bool(kwargs.get("layer4", 1))
+
+            # Constructor takes a single weather string; CLI supplies a list.
+
+            _wc = kwargs.get("weather_conditions")
+
+            if isinstance(_wc, (list, tuple)) and _wc:
+
+                ctor_kwargs["weather"] = _wc[0]
+
+            elif isinstance(_wc, str):
+
+                ctor_kwargs["weather"] = _wc
+
+            ctor_kwargs.setdefault("num_other_vehicles", None)
+
+            ctor_kwargs.setdefault("randomize_everything", True)
+
+            scenario = FreeDriveFrontCamScenario(**ctor_kwargs)
+
             out_dir = scenario.run()
 
             print(f"[scenarios] Complete! Output: {out_dir}")
+
             print(f"[scenarios] Video: {out_dir}/front_cam_{kwargs['fps']}fps.mp4")
+
             print(f"[scenarios] Labels: {out_dir}/labels.json, {out_dir}/labels.csv")
 
 
@@ -193,7 +254,7 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--type",
         required=True,
-        choices=["free_drive_front_cam_v2"],
+        choices=["free_drive_front_cam_v2_revision"],
         help="Scenario generator type.",
     )
     parser_generate.add_argument(
@@ -219,7 +280,7 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--videos_per_weather",
         type=int,
-        default=20,
+        default=1,
         help="Number of videos to generate per weather condition (for batch generation)."
     )
     parser_generate.add_argument(
@@ -234,6 +295,11 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         "--dataset_mode",
         action="store_true",
         help="Enable enhanced dataset generation mode with town/weather organization and consolidated annotations."
+    )
+    parser_generate.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip the confirmation prompt for large dataset runs."
     )
     parser_generate.add_argument(
         "--towns",
@@ -358,6 +424,17 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         default=False,
         help="Enable emergency/corner case scenarios (child chasing ball, jaywalking, etc.)."
     )
+
+    # === FOUR-LAYER CROSSING-RATE ENGINEERING (ABLATION) ===
+    # 1 = layer ON, 0 = layer OFF. Baseline (native ~9%) = all zero + crossing_ratio 0.
+    parser_generate.add_argument("--layer1", type=int, default=1, choices=[0, 1],
+                                 help="Layer 1: crosser allocation at spawn (uses --crossing_ratio).")
+    parser_generate.add_argument("--layer2", type=int, default=1, choices=[0, 1],
+                                 help="Layer 2: normal/sudden/jaywalk behaviour-type split among crossers.")
+    parser_generate.add_argument("--layer3", type=int, default=1, choices=[0, 1],
+                                 help="Layer 3: mid-road jaywalker injection (±1.5 m in the driving lane).")
+    parser_generate.add_argument("--layer4", type=int, default=1, choices=[0, 1],
+                                 help="Layer 4: group crossing formation (leader-synchronised).")
 
     return subparsers
 

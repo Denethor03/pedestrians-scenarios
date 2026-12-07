@@ -233,29 +233,36 @@ class FreeDriveFrontCamScenario:
                 "preferred_ids": [1, 2, 7, 14, 21, 28, 35, 42],
                 "speed_range": (1.1, 1.4),
                 "behavior": "confident",
-               
+                "attention_span": 0.8,
+                "hesitation_duration": 0.3,
             },
             "casual_person": {
                 "preferred_ids": [3, 8, 15, 22, 29, 36, 43],
                 "speed_range": (0.9, 1.3),
                 "behavior": "normal",
-
+                "attention_span": 0.7,
+                "hesitation_duration": 0.8,
             },
             "elderly_person": {
                 "preferred_ids": [5, 12, 19, 26, 33, 40],
                 "speed_range": (0.6, 0.9),
                 "behavior": "cautious",
+                "attention_span": 0.95,
+                "hesitation_duration": 2.0,
             },
             "young_person": {
                 "preferred_ids": [4, 9, 16, 23, 30, 37, 44],
                 "speed_range": (1.2, 1.8),
                 "behavior": "energetic",
-
+                "attention_span": 0.5,
+                "hesitation_duration": 0.2,
             },
             "parent_with_child": {
                 "preferred_ids": [6, 13, 20, 27, 34, 41],
                 "speed_range": (0.8, 1.1),
                 "behavior": "protective",
+                "attention_span": 0.9,
+                "hesitation_duration": 1.2,
             }
         }
 
@@ -1215,7 +1222,8 @@ class FreeDriveFrontCamScenario:
                 skeleton_keypoints = self._generate_skeleton_keypoints(pedestrian)
 
                 # Crossing detection
-                is_currently_crossing = self._is_pedestrian_crossing_stable(ped_state)
+                is_currently_crossing = self._is_pedestrian_on_driving_lane(ped_state)
+
                 crossing = 1 if is_currently_crossing else 0
 
                 # Debug output every 30 frames (ablation diagnostics)
@@ -1306,6 +1314,22 @@ class FreeDriveFrontCamScenario:
     # ==============================================================================
     # STEP 4: Updated crossing detection
     # ==============================================================================
+    def _is_pedestrian_on_driving_lane(self, ped_state: PedState) -> bool:
+        ped_location = ped_state.actor.get_location()
+        waypoint = self.world.get_map().get_waypoint(
+            ped_location,
+            project_to_road=True,
+            lane_type=carla.LaneType.Driving
+        )
+        if waypoint is None:
+            return False
+
+        distance_to_lane_center = math.hypot(
+            ped_location.x - waypoint.transform.location.x,
+            ped_location.y - waypoint.transform.location.y
+        )
+        road_edge_with_margin = waypoint.lane_width / 2 + 0.20
+        return distance_to_lane_center <= road_edge_with_margin
 
     def _is_pedestrian_crossing_stable(self, ped_state: PedState) -> bool:
         """
