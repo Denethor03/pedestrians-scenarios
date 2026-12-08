@@ -12,6 +12,7 @@ from threading import Event
 import glob
 import math
 from dataclasses import dataclass, asdict
+from collections import defaultdict
 from enum import Enum
 import gc
 import numpy as np
@@ -34,6 +35,39 @@ SKELETON_KEYPOINTS = []  # Empty to avoid errors
 
 # Written into a clip directory as the very last step of a successful run
 CLIP_COMPLETE_MARKER = "clip_complete.json"
+
+# Semantic tag of pedestrians in CARLA 0.9.13 (R channel of the instance /
+# semantic segmentation image). Changed to 12 in 0.9.14, so prefer the enum.
+try:
+    TAG_PEDESTRIAN = int(carla.CityObjectLabel.Pedestrians)
+except Exception:
+    TAG_PEDESTRIAN = 4
+
+
+def _box_iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _pedestrian_blobs(iseg_image) -> Dict[int, Tuple[int, List[int]]]:
+    """Instance-segmentation image -> {instance_key: (pixel_count, [x1, y1, x2, y2])}
+    for every pedestrian instance actually rendered (i.e. not occluded) in it.
+    The object id lives in the G and B channels (BGRA layout)."""
+    img = np.frombuffer(iseg_image.raw_data, dtype=np.uint8).reshape(iseg_image.height, iseg_image.width, 4)
+    ys, xs = np.nonzero(img[..., 2] == TAG_PEDESTRIAN)
+    if not len(ys):
+        return {}
+    key = (img[ys, xs, 1].astype(np.int64) << 8) | img[ys, xs, 0]
+    uniq, inv = np.unique(key, return_inverse=True)
+    out = {}
+    for i, k in enumerate(uniq):
+        sel = inv == i
+        yy, xx = ys[sel], xs[sel]
+        out[int(k)] = (int(sel.sum()), [int(xx.min()), int(yy.min()), int(xx.max()) + 1, int(yy.max()) + 1])
+    return out
 
 
 class PedestrianBehaviorState(Enum):
@@ -129,6 +163,13 @@ class PedestrianLabel:
     distance_to_ego: float
     visible: bool
     crossing_point: int  # NEW: Frame when crossing starts (or first frame if never crosses)
+    # Sensor-based visibility (instance segmentation camera co-located with RGB).
+    # bbox_visible: tight box around the pedestrian's pixels actually seen by the
+    # camera (None when the heuristic fallback was used); visible_px: number of
+    # those pixels; visibility_ratio: visible_px / area of the projected bbox.
+    bbox_visible: Optional[List[float]] = None
+    visible_px: int = -1
+    visibility_ratio: float = -1.0
 
 
 @dataclass
@@ -188,7 +229,12 @@ class FreeDriveFrontCamScenario:
             enable_layer2_behavior: bool = True,     # L2: normal/sudden/jaywalk type split
             enable_layer3_jaywalkers: bool = True,   # L3: mid-road jaywalker injection
             enable_layer4_groups: bool = True,       # L4: group crossing formation
-            weather: str = None
+            weather: str = None,
+            # ===== Sensor-based (occlusion-aware) visibility =====
+            occlusion_aware_visibility: bool = True,
+            min_visible_px: int = 30,
+            min_visible_ratio: float = 0.05,
+            save_instance_segmentation: bool = False,
 
             # enable_lidar: bool = True,  # ADD THIS Lidar
             # enable_dvs: bool = True,  # ADD THIS for DVS
@@ -227,6 +273,22 @@ class FreeDriveFrontCamScenario:
         self.dvs_sigma_negative_threshold = 0.0
 
         self.enable_emergency_scenarios = enable_emergency_scenarios
+
+        # Visibility from the camera's point of view: an instance-segmentation
+        # camera with the same pose/resolution/FOV as the RGB camera tells which
+        # pedestrian pixels are actually rendered (not hidden by buildings,
+        # vehicles, other pedestrians, ...).
+        self.occlusion_aware_visibility = occlusion_aware_visibility
+        self.min_visible_px = int(min_visible_px)
+        self.min_visible_ratio = float(min_visible_ratio)
+        self.save_instance_segmentation = save_instance_segmentation
+        self.iseg_camera: Optional[carla.Actor] = None
+        # In 0.9.13 the instance id is NOT the actor id, so each instance id is
+        # assigned to the walker whose projected box it overlaps best, with IoU
+        # votes accumulated over frames (ids are stable within an episode).
+        self._iseg_votes = defaultdict(lambda: defaultdict(float))  # inst -> actor_id -> sum IoU
+        self._iseg_seen = defaultdict(int)                          # inst -> frames seen
+        self._iseg_min_mean_iou = 0.25
 
         # Initialize seed first for consistent randomization
         if seed is None:
@@ -1141,9 +1203,96 @@ class FreeDriveFrontCamScenario:
             return False
 
     # Fix: Stable crossing detection in _capture_frame_labels method
-    def _capture_frame_labels(self, frame_id: int):
-        """Capture labels ONLY for truly visible pedestrians"""
+    def _projected_ped_box(self, pedestrian: carla.Actor) -> Optional[List[float]]:
+        """Full projected 3D bounding box of a walker (all corners in front of the
+        camera, clipped to the image). Used to match instance-segmentation blobs."""
+        try:
+            bb = pedestrian.bounding_box
+            corners = bb.get_world_vertices(pedestrian.get_transform())
+        except Exception:
+            return None
+        cam_tf = self.camera.get_transform()
+        cam_loc = cam_tf.location
+        fwd, right, up = cam_tf.get_forward_vector(), cam_tf.get_right_vector(), cam_tf.get_up_vector()
+        f = (self.width / 2.0) / math.tan(math.radians(self.fov) / 2.0)
+        us, vs = [], []
+        for c in corners:
+            rx, ry, rz = c.x - cam_loc.x, c.y - cam_loc.y, c.z - cam_loc.z
+            z = rx * fwd.x + ry * fwd.y + rz * fwd.z
+            if z <= 0.1:
+                continue
+            x = rx * right.x + ry * right.y + rz * right.z
+            y = rx * up.x + ry * up.y + rz * up.z
+            us.append(x * f / z + self.width / 2.0)
+            vs.append(-y * f / z + self.height / 2.0)
+        if not us:
+            return None
+        x1, x2 = max(0.0, min(us)), min(float(self.width), max(us))
+        y1, y2 = max(0.0, min(vs)), min(float(self.height), max(vs))
+        if x2 - x1 < 1 or y2 - y1 < 1:
+            return None
+        return [x1, y1, x2, y2]
+
+    def _sensor_visibility(self, iseg_image) -> Dict[int, Tuple[int, Optional[List[int]], float]]:
+        """-> {walker_actor_id: (visible_px, bbox_visible, visibility_ratio)} for all
+        tracked pedestrians, computed from what the instance-segmentation camera
+        actually rendered in this frame."""
+        cand = {}
+        for ped_state in self._ped_states:
+            actor = ped_state.actor
+            if actor is None or not actor.is_alive:
+                continue
+            box = self._projected_ped_box(actor)
+            if box is not None:
+                cand[actor.id] = box
+
+        blobs = _pedestrian_blobs(iseg_image)
+        for key, (_n, blob_box) in blobs.items():
+            self._iseg_seen[key] += 1
+            for aid, box in cand.items():
+                iou = _box_iou(blob_box, box)
+                if iou > 0.05:
+                    self._iseg_votes[key][aid] += iou
+
+        owned = defaultdict(list)  # actor_id -> instance keys
+        for key in blobs:
+            votes = self._iseg_votes.get(key)
+            if not votes:
+                continue
+            aid, score = max(votes.items(), key=lambda kv: kv[1])
+            if score / self._iseg_seen[key] >= self._iseg_min_mean_iou:
+                owned[aid].append(key)
+
+        result = {}
+        for aid, box in cand.items():
+            keys = [k for k in owned.get(aid, []) if _box_iou(blobs[k][1], box) > 0.0]
+            vis_px = int(sum(blobs[k][0] for k in keys))
+            if keys:
+                bx = np.array([blobs[k][1] for k in keys])
+                bbox_vis = [int(bx[:, 0].min()), int(bx[:, 1].min()), int(bx[:, 2].max()), int(bx[:, 3].max())]
+            else:
+                bbox_vis = None
+            area = max((box[2] - box[0]) * (box[3] - box[1]), 1.0)
+            result[aid] = (vis_px, bbox_vis, vis_px / area)
+        return result
+
+    def _capture_frame_labels(self, frame_id: int, iseg_image=None):
+        """Capture labels ONLY for pedestrians visible from the camera.
+
+        With an instance-segmentation frame (default) a pedestrian is visible when
+        at least `min_visible_px` of its pixels are rendered AND they cover at
+        least `min_visible_ratio` of its projected box, i.e. occlusion by
+        buildings, vehicles, poles, other pedestrians... is taken into account.
+        Without it (sensor disabled or frame missing) the old geometric
+        heuristic (frustum + box size, no occlusion) is used."""
         ego_location = self.vehicle.get_location()
+
+        sensor_vis = None
+        if iseg_image is not None:
+            try:
+                sensor_vis = self._sensor_visibility(iseg_image)
+            except Exception as e:
+                print(f"[scenario] Warning: instance-segmentation visibility failed ({e}); using heuristic")
 
         for ped_state in self._ped_states:
             try:
@@ -1154,8 +1303,14 @@ class FreeDriveFrontCamScenario:
                 ped_location = pedestrian.get_location()
                 distance_to_ego = ped_location.distance(ego_location)
 
-                # ===== CRITICAL: Enhanced visibility check =====
-                visible = self._is_pedestrian_truly_visible(pedestrian)
+                # ===== Visibility from the sensor's point of view =====
+                bbox_visible, visible_px, visibility_ratio = None, -1, -1.0
+                if sensor_vis is not None:
+                    visible_px, bbox_visible, visibility_ratio = sensor_vis.get(pedestrian.id, (0, None, 0.0))
+                    visible = (visible_px >= self.min_visible_px and
+                               visibility_ratio >= self.min_visible_ratio)
+                else:
+                    visible = self._is_pedestrian_truly_visible(pedestrian)
 
                 if not visible:
                     continue  # Skip this pedestrian completely
@@ -1217,7 +1372,10 @@ class FreeDriveFrontCamScenario:
                     behavior_type=ped_state.behavior_type,
                     distance_to_ego=distance_to_ego,
                     visible=True,  # Only save if truly visible
-                    crossing_point=crossing_point_for_label
+                    crossing_point=crossing_point_for_label,
+                    bbox_visible=bbox_visible,
+                    visible_px=int(visible_px),
+                    visibility_ratio=round(float(visibility_ratio), 4),
                 )
 
                 self.labels.append(label)
@@ -1521,7 +1679,9 @@ class FreeDriveFrontCamScenario:
                     'video_id', 'frame_id', 'pedestrian_id',
                     'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                     'crossing', 'crossing_point',  # NEW: crossing_point after crossing
-                    'behavior_type', 'distance_to_ego', 'visible'
+                    'behavior_type', 'distance_to_ego', 'visible',
+                    'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                    'visible_px', 'visibility_ratio'
                 ]
 
                 # Add skeleton keypoint headers
@@ -1537,7 +1697,9 @@ class FreeDriveFrontCamScenario:
                         label.bbox[0], label.bbox[1], label.bbox[2], label.bbox[3],
                         label.crossing, label.crossing_point,  # NEW: include crossing_point
                         label.behavior_type,
-                        round(label.distance_to_ego, 2), label.visible
+                        round(label.distance_to_ego, 2), label.visible,
+                        *(label.bbox_visible or ['', '', '', '']),
+                        label.visible_px, label.visibility_ratio
                     ]
 
                     row.extend(label.skeleton_keypoints)
@@ -3646,6 +3808,27 @@ class FreeDriveFrontCamScenario:
             print(f"[scenario] Error setting up DVS camera: {e}")
             return None
 
+    def _setup_instance_seg_camera(self, bp_lib, vehicle) -> Optional[carla.Actor]:
+        """Instance segmentation camera with exactly the RGB camera's pose,
+        resolution and FOV, so its pixels line up 1:1 with the saved images."""
+        try:
+            bp = bp_lib.find('sensor.camera.instance_segmentation')
+            bp.set_attribute('image_size_x', str(self.width))
+            bp.set_attribute('image_size_y', str(self.height))
+            bp.set_attribute('fov', str(self.fov))
+            bp.set_attribute('sensor_tick', '0.0')
+            cam = self.world.spawn_actor(
+                bp, self._driver_eye_transform(), attach_to=vehicle,
+                attachment_type=carla.AttachmentType.Rigid
+            )
+            print(f"[scenario] Instance segmentation camera configured (occlusion-aware visibility, "
+                  f"min_visible_px={self.min_visible_px}, min_visible_ratio={self.min_visible_ratio})")
+            return cam
+        except Exception as e:
+            print(f"[scenario] WARNING: instance segmentation camera unavailable ({e}); "
+                  f"falling back to geometric visibility WITHOUT occlusion")
+            return None
+
     def _save_lidar_frame(self, lidar_data, frame_idx: int, output_dir: Path):
         """Save LiDAR point cloud data"""
         try:
@@ -3713,6 +3896,12 @@ class FreeDriveFrontCamScenario:
                     "range": self.lidar_range if self.enable_lidar else None,
                     "points_per_second": self.lidar_points_per_second if self.enable_lidar else None,
                 },
+                "visibility": {
+                    "method": ("instance_segmentation" if self.iseg_camera is not None
+                               else "geometric_heuristic"),
+                    "min_visible_px": self.min_visible_px,
+                    "min_visible_ratio": self.min_visible_ratio,
+                },
                 "dvs": {
                     "enabled": self.enable_dvs,
                     "width": self.width if self.enable_dvs else None,
@@ -3749,7 +3938,8 @@ class FreeDriveFrontCamScenario:
             sensors = [
                 ('camera', self.camera),
                 ('lidar', self.lidar),
-                ('dvs_camera', self.dvs_camera)
+                ('dvs_camera', self.dvs_camera),
+                ('iseg_camera', self.iseg_camera)
             ]
 
             for name, sensor in sensors:
@@ -3849,6 +4039,9 @@ class FreeDriveFrontCamScenario:
             self.camera = None
             self.lidar = None
             self.dvs_camera = None
+            self.iseg_camera = None
+            self._iseg_votes.clear()
+            self._iseg_seen.clear()
             self.vehicle = None
             self.walker_controllers.clear()
             self.walkers.clear()
@@ -4649,6 +4842,11 @@ class FreeDriveFrontCamScenario:
             if self.enable_dvs:
                 self.dvs_camera = self._setup_dvs_camera(bp_lib, self.vehicle)
 
+            # Instance segmentation camera for occlusion-aware visibility
+            if self.occlusion_aware_visibility:
+                self.iseg_camera = self._setup_instance_seg_camera(bp_lib, self.vehicle)
+            iseg_queue = Queue(maxsize=200) if self.iseg_camera else None
+
             # Setup image capture
             image_queue = Queue(maxsize=200)
             lidar_queue = Queue(maxsize=200) if self.enable_lidar else None
@@ -4689,6 +4887,17 @@ class FreeDriveFrontCamScenario:
                 self.lidar.listen(save_lidar_data)
             if self.dvs_camera:
                 self.dvs_camera.listen(save_dvs_data)
+            if self.iseg_camera:
+                def save_iseg(data):
+                    try:
+                        iseg_queue.put_nowait(data)
+                    except Exception:
+                        try:
+                            iseg_queue.get_nowait()
+                            iseg_queue.put_nowait(data)
+                        except Exception:
+                            pass
+                self.iseg_camera.listen(save_iseg)
 
             # Prepare output directory
             out_dir = self._ensure_output_dir(current_map_name)
@@ -4734,6 +4943,8 @@ class FreeDriveFrontCamScenario:
                 # short timeout; a missing frame is saved as an empty event file.
                 dvs_data = (self._get_frame_data(dvs_queue, world_frame, timeout=0.3)
                             if self.dvs_camera and dvs_queue else None)
+                iseg_data = (self._get_frame_data(iseg_queue, world_frame, timeout=2.0)
+                             if self.iseg_camera and iseg_queue else None)
 
                 if frame_idx >= 5:
                     filename = f"{saved_frames:06d}.png"
@@ -4746,9 +4957,17 @@ class FreeDriveFrontCamScenario:
                     if self.dvs_camera:
                         self._save_dvs_frame(dvs_data, saved_frames, out_dir)
 
+                    if self.iseg_camera and iseg_data is None:
+                        print(f"[scenario] Warning: no instance-segmentation frame for {saved_frames}, "
+                              f"falling back to geometric visibility")
+                    if iseg_data is not None and self.save_instance_segmentation:
+                        iseg_dir = out_dir / "instance_segmentation"
+                        iseg_dir.mkdir(exist_ok=True)
+                        iseg_data.save_to_disk(str(iseg_dir / filename))
+
                     # Capture labels only for visible pedestrians.
                     # (This was called twice per frame -> every label duplicated.)
-                    self._capture_frame_labels(saved_frames)
+                    self._capture_frame_labels(saved_frames, iseg_data)
 
                     saved_frames += 1
 
@@ -5320,7 +5539,9 @@ def generate_dataset_batch_sequential(
                 'frame_id', 'pedestrian_id',
                 'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                 'crossing', 'crossing_point',
-                'behavior_type', 'distance_to_ego', 'visible'
+                'behavior_type', 'distance_to_ego', 'visible',
+                'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                'visible_px', 'visibility_ratio'
             ]
 
             # Add skeleton keypoint headers
@@ -5343,7 +5564,10 @@ def generate_dataset_batch_sequential(
                     label['crossing_point'],
                     label['behavior_type'],
                     round(label['distance_to_ego'], 2),
-                    label['visible']
+                    label['visible'],
+                    *(label.get('bbox_visible') or ['', '', '', '']),
+                    label.get('visible_px', -1),
+                    label.get('visibility_ratio', -1.0)
                 ]
 
                 row.extend(label['skeleton_keypoints'])
@@ -5457,7 +5681,9 @@ def _save_combined_annotations(
                 'frame_id', 'pedestrian_id',
                 'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                 'crossing', 'crossing_point',
-                'behavior_type', 'distance_to_ego', 'visible'
+                'behavior_type', 'distance_to_ego', 'visible',
+                'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                'visible_px', 'visibility_ratio'
             ]
 
             # Add skeleton keypoint headers
@@ -5480,7 +5706,10 @@ def _save_combined_annotations(
                     label['crossing_point'],
                     label['behavior_type'],
                     round(label['distance_to_ego'], 2),
-                    label['visible']
+                    label['visible'],
+                    *(label.get('bbox_visible') or ['', '', '', '']),
+                    label.get('visible_px', -1),
+                    label.get('visibility_ratio', -1.0)
                 ]
 
                 row.extend(label['skeleton_keypoints'])

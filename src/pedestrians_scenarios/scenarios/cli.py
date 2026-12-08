@@ -35,6 +35,7 @@ _FORWARDED_SCENARIO_ARGS = (
     "ped_safety_buffer_max", "ped_max_wait_min", "ped_max_wait_max",
     "ped_cross_width_min", "ped_cross_width_max",
     "enable_lidar", "enable_dvs", "enable_emergency_scenarios",
+    "min_visible_px", "min_visible_ratio", "save_instance_segmentation",
 )
 
 
@@ -46,6 +47,7 @@ def _batch_scenario_kwargs(kwargs):
         enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
         enable_layer4_groups=bool(kwargs.get("layer4", 1)),
         reload_every=kwargs.get("reload_every", 0),
+        occlusion_aware_visibility=not kwargs.get("no_occlusion_check", False),
     )
     return out
 
@@ -224,6 +226,8 @@ def scenarios_generate_command(**kwargs):
             ctor_kwargs["enable_layer3_jaywalkers"] = bool(kwargs.get("layer3", 1))
 
             ctor_kwargs["enable_layer4_groups"] = bool(kwargs.get("layer4", 1))
+
+            ctor_kwargs["occlusion_aware_visibility"] = not kwargs.get("no_occlusion_check", False)
 
             # Constructor takes a single weather string; CLI supplies a list.
 
@@ -446,6 +450,27 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         action="store_true",
         default=False,
         help="Enable DVS (Dynamic Vision Sensor) camera recording."
+    )
+
+    # === VISIBILITY (from the camera's point of view) ===
+    parser_generate.add_argument(
+        "--no_occlusion_check",
+        action="store_true",
+        default=False,
+        help="Disable the instance-segmentation camera and fall back to the old geometric "
+             "visibility heuristic (labels pedestrians hidden behind buildings/vehicles)."
+    )
+    parser_generate.add_argument(
+        "--min_visible_px", type=int, default=30,
+        help="A pedestrian is labelled only if at least this many of its pixels are seen by the camera."
+    )
+    parser_generate.add_argument(
+        "--min_visible_ratio", type=float, default=0.05,
+        help="...and those pixels cover at least this fraction of its projected 3D box."
+    )
+    parser_generate.add_argument(
+        "--save_instance_segmentation", action="store_true", default=False,
+        help="Also save the instance segmentation frames (<clip>/instance_segmentation/*.png)."
     )
 
     # === EMERGENCY SCENARIOS ===

@@ -7,6 +7,12 @@ It isn't intended for fully standalone use.To generate PedSynth++/pedestrian sce
 
 Copy the `.env.template` file to `.env` and edit the values as required.
 
+## Ego-vehicle dataset generation (`scenarios generate`)
+
+See [src/pedestrians_scenarios/scenarios/README.md](src/pedestrians_scenarios/scenarios/README.md)
+for usage, output and label format, sensor-based (occlusion-aware) visibility, and the list of
+fixes in the `fix/generation-bugs` branch.
+
 ## Available options
 
 Run `python -m pedestrians_scenarios --help` to see the full list of available options.
