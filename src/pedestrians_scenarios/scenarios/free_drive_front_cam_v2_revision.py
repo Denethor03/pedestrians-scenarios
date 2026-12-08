@@ -12,6 +12,7 @@ from threading import Event
 import glob
 import math
 from dataclasses import dataclass, asdict
+from collections import defaultdict
 from enum import Enum
 import gc
 import numpy as np
@@ -19,7 +20,9 @@ import numpy as np
 import carla
 from carla import command as cmd
 
-PREFERRED_TOWNS = [f"Town{n:02d}" for n in range(1, 11)]
+# Town08/Town09 do not ship with CARLA and Town10 is called "Town10HD", so the
+# previous range(1, 11) silently dropped Town10HD from the RANDOM pool.
+PREFERRED_TOWNS = [f"Town{n:02d}" for n in range(1, 8)] + ["Town10HD"]
 
 # Skeleton keypoints mapping (COCO-style 17 keypoints)
 # SKELETON_KEYPOINTS = [
@@ -29,6 +32,42 @@ PREFERRED_TOWNS = [f"Town{n:02d}" for n in range(1, 11)]
 #     "left_knee", "right_knee", "left_ankle", "right_ankle"
 # ]
 SKELETON_KEYPOINTS = []  # Empty to avoid errors
+
+# Written into a clip directory as the very last step of a successful run
+CLIP_COMPLETE_MARKER = "clip_complete.json"
+
+# Semantic tag of pedestrians in CARLA 0.9.13 (R channel of the instance /
+# semantic segmentation image). Changed to 12 in 0.9.14, so prefer the enum.
+try:
+    TAG_PEDESTRIAN = int(carla.CityObjectLabel.Pedestrians)
+except Exception:
+    TAG_PEDESTRIAN = 4
+
+
+def _box_iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _pedestrian_blobs(iseg_image) -> Dict[int, Tuple[int, List[int]]]:
+    """Instance-segmentation image -> {instance_key: (pixel_count, [x1, y1, x2, y2])}
+    for every pedestrian instance actually rendered (i.e. not occluded) in it.
+    The object id lives in the G and B channels (BGRA layout)."""
+    img = np.frombuffer(iseg_image.raw_data, dtype=np.uint8).reshape(iseg_image.height, iseg_image.width, 4)
+    ys, xs = np.nonzero(img[..., 2] == TAG_PEDESTRIAN)
+    if not len(ys):
+        return {}
+    key = (img[ys, xs, 1].astype(np.int64) << 8) | img[ys, xs, 0]
+    uniq, inv = np.unique(key, return_inverse=True)
+    out = {}
+    for i, k in enumerate(uniq):
+        sel = inv == i
+        yy, xx = ys[sel], xs[sel]
+        out[int(k)] = (int(sel.sum()), [int(xx.min()), int(yy.min()), int(xx.max()) + 1, int(yy.max()) + 1])
+    return out
 
 
 class PedestrianBehaviorState(Enum):
@@ -124,6 +163,13 @@ class PedestrianLabel:
     distance_to_ego: float
     visible: bool
     crossing_point: int  # NEW: Frame when crossing starts (or first frame if never crosses)
+    # Sensor-based visibility (instance segmentation camera co-located with RGB).
+    # bbox_visible: tight box around the pedestrian's pixels actually seen by the
+    # camera (None when the heuristic fallback was used); visible_px: number of
+    # those pixels; visibility_ratio: visible_px / area of the projected bbox.
+    bbox_visible: Optional[List[float]] = None
+    visible_px: int = -1
+    visibility_ratio: float = -1.0
 
 
 @dataclass
@@ -155,7 +201,7 @@ class FreeDriveFrontCamScenario:
             seed: int = None,
             subdir: str = None,
             vehicle_id: str = "vehicle.tesla.model3",
-            ego_slowdown_pct: float = 70.0,
+            ego_slowdown_pct: Optional[float] = None,  # None -> randomized
             num_pedestrians: int = None,
             crossing_ratio: float = 0.5,
             ped_speed_min: float = 0.9,
@@ -173,9 +219,9 @@ class FreeDriveFrontCamScenario:
             ped_cross_width_min: float = 6.0,
             ped_cross_width_max: float = 10.0,
             num_other_vehicles: int = None,
-            sudden_crossing_ratio: float = 0.3,
-            jaywalking_ratio: float = 0.2,
-            distracted_ped_ratio: float = 0.1,
+            sudden_crossing_ratio: Optional[float] = None,  # L2 share of crossers; None -> 0.25
+            jaywalking_ratio: Optional[float] = None,       # L2 share of crossers; None -> 0.25
+            distracted_ped_ratio: Optional[float] = None,   # share of non-crossers; None -> 0.5
             randomize_everything: bool = True,
             enable_emergency_scenarios=False,  # For corner/enmergency cases
             # ===== Four-layer crossing-rate engineering gates (ablation) =====
@@ -183,7 +229,12 @@ class FreeDriveFrontCamScenario:
             enable_layer2_behavior: bool = True,     # L2: normal/sudden/jaywalk type split
             enable_layer3_jaywalkers: bool = True,   # L3: mid-road jaywalker injection
             enable_layer4_groups: bool = True,       # L4: group crossing formation
-            weather: str = None
+            weather: str = None,
+            # ===== Sensor-based (occlusion-aware) visibility =====
+            occlusion_aware_visibility: bool = True,
+            min_visible_px: int = 30,
+            min_visible_ratio: float = 0.05,
+            save_instance_segmentation: bool = False,
 
             # enable_lidar: bool = True,  # ADD THIS Lidar
             # enable_dvs: bool = True,  # ADD THIS for DVS
@@ -211,7 +262,9 @@ class FreeDriveFrontCamScenario:
         self.lidar_channels = 64
         self.lidar_range = 100.0
         self.lidar_points_per_second = 1000000
-        self.lidar_rotation_frequency = 20
+        # One full 360 deg sweep per simulation tick (fixed_delta = 1/fps).
+        # With 20 Hz at 30 FPS every saved frame only covered 240 deg.
+        self.lidar_rotation_frequency = fps
 
         # DVS configuration
         self.dvs_positive_threshold = 0.3
@@ -220,6 +273,22 @@ class FreeDriveFrontCamScenario:
         self.dvs_sigma_negative_threshold = 0.0
 
         self.enable_emergency_scenarios = enable_emergency_scenarios
+
+        # Visibility from the camera's point of view: an instance-segmentation
+        # camera with the same pose/resolution/FOV as the RGB camera tells which
+        # pedestrian pixels are actually rendered (not hidden by buildings,
+        # vehicles, other pedestrians, ...).
+        self.occlusion_aware_visibility = occlusion_aware_visibility
+        self.min_visible_px = int(min_visible_px)
+        self.min_visible_ratio = float(min_visible_ratio)
+        self.save_instance_segmentation = save_instance_segmentation
+        self.iseg_camera: Optional[carla.Actor] = None
+        # In 0.9.13 the instance id is NOT the actor id, so each instance id is
+        # assigned to the walker whose projected box it overlaps best, with IoU
+        # votes accumulated over frames (ids are stable within an episode).
+        self._iseg_votes = defaultdict(lambda: defaultdict(float))  # inst -> actor_id -> sum IoU
+        self._iseg_seen = defaultdict(int)                          # inst -> frames seen
+        self._iseg_min_mean_iou = 0.25
 
         # Initialize seed first for consistent randomization
         if seed is None:
@@ -233,51 +302,63 @@ class FreeDriveFrontCamScenario:
                 "preferred_ids": [1, 2, 7, 14, 21, 28, 35, 42],
                 "speed_range": (1.1, 1.4),
                 "behavior": "confident",
-               
+                "attention_span": 0.8,
+                "hesitation_duration": 0.3,
             },
             "casual_person": {
                 "preferred_ids": [3, 8, 15, 22, 29, 36, 43],
                 "speed_range": (0.9, 1.3),
                 "behavior": "normal",
-
+                "attention_span": 0.7,
+                "hesitation_duration": 0.8,
             },
             "elderly_person": {
                 "preferred_ids": [5, 12, 19, 26, 33, 40],
                 "speed_range": (0.6, 0.9),
                 "behavior": "cautious",
+                "attention_span": 0.95,
+                "hesitation_duration": 2.0,
             },
             "young_person": {
                 "preferred_ids": [4, 9, 16, 23, 30, 37, 44],
                 "speed_range": (1.2, 1.8),
                 "behavior": "energetic",
-
+                "attention_span": 0.5,
+                "hesitation_duration": 0.2,
             },
             "parent_with_child": {
                 "preferred_ids": [6, 13, 20, 27, 34, 41],
                 "speed_range": (0.8, 1.1),
                 "behavior": "protective",
+                "attention_span": 0.9,
+                "hesitation_duration": 1.2,
             }
         }
 
         # Randomize parameters if requested
+        # Values passed explicitly (CLI) always win; only unset ones are randomized.
+        # Previously the randomize branch overwrote CLI values unconditionally.
+        self.town = town
         if randomize_everything:
-            self.town = town if town != "RANDOM" else "RANDOM"
-            self.ego_slowdown_pct = self.rng.uniform(15.0, 35.0)  # for fast -20, -10
+            self.ego_slowdown_pct = (ego_slowdown_pct if ego_slowdown_pct is not None
+                                     else self.rng.uniform(15.0, 35.0))
             # Adjust spawning for better visibility - increased minimum from 5 to 8
             self.num_pedestrians = num_pedestrians if num_pedestrians is not None else self.rng.randint(8, 12)
             self.num_other_vehicles = num_other_vehicles if num_other_vehicles is not None else self.rng.randint(5, 10)
-            self.sudden_crossing_ratio = self.rng.uniform(0.3, 0.5)
-            self.jaywalking_ratio = self.rng.uniform(0.2, 0.4)
-            self.distracted_ped_ratio = self.rng.uniform(0.05, 0.15)
         else:
-            self.town = town
-            # self.ego_slowdown_pct = self.rng.uniform(-5.0, 15.0)  # Near speed limit for smooth movement
-            self.ego_slowdown_pct = 25.0  # -5 for fast
+            self.ego_slowdown_pct = ego_slowdown_pct if ego_slowdown_pct is not None else 25.0
             self.num_pedestrians = num_pedestrians if num_pedestrians is not None else 10
             self.num_other_vehicles = num_other_vehicles if num_other_vehicles is not None else 10
-            self.sudden_crossing_ratio = sudden_crossing_ratio
-            self.jaywalking_ratio = jaywalking_ratio
-            self.distracted_ped_ratio = distracted_ped_ratio
+
+        # Layer-2 split among crossers (normal / sudden / jaywalk) and the
+        # distracted share among non-crossers. These were accepted from the CLI
+        # before but never used (the split was hardcoded to 50/25/25).
+        self.sudden_crossing_ratio = 0.25 if sudden_crossing_ratio is None else float(sudden_crossing_ratio)
+        self.jaywalking_ratio = 0.25 if jaywalking_ratio is None else float(jaywalking_ratio)
+        if self.sudden_crossing_ratio < 0 or self.jaywalking_ratio < 0 or \
+                self.sudden_crossing_ratio + self.jaywalking_ratio > 1.0:
+            raise ValueError("sudden_crossing_ratio and jaywalking_ratio must be >= 0 and sum to <= 1.0")
+        self.distracted_ped_ratio = 0.5 if distracted_ped_ratio is None else float(distracted_ped_ratio)
 
         # Other parameters
         self.crossing_ratio = crossing_ratio
@@ -330,6 +411,17 @@ class FreeDriveFrontCamScenario:
         # Track ego vehicle route for better spawning
         self.ego_route_waypoints = []
         self.dynamic_spawn_distance = 100.0  # Spawn actors within this distance of route
+
+        # Cached carla.Map. world.get_map() is an RPC that re-downloads and parses
+        # the whole OpenDRIVE file; it used to be called per pedestrian per frame.
+        self._map: Optional[carla.Map] = None
+        # Actors that are not walkers/vehicles (e.g. debris props) - destroyed in cleanup
+        self.extra_actors: List[carla.Actor] = []
+
+    def _get_map(self) -> carla.Map:
+        if self._map is None:
+            self._map = self.world.get_map()
+        return self._map
 
     def _set_specific_weather(self, weather_type: str):
         """Set specific weather condition with proper lighting"""
@@ -790,80 +882,11 @@ class FreeDriveFrontCamScenario:
         except Exception as e:
             return [0.0, 0.0, 0] * len(SKELETON_KEYPOINTS)
 
-    def _calculate_pedestrian_bbox(self, pedestrian: carla.Actor) -> List[float]:
-        """
-        Calculate tight 2D bounding box from visible skeleton keypoints
-        """
-        try:
-            # Generate skeleton keypoints with prediction
-            keypoints = self._generate_skeleton_keypoints(pedestrian)
-
-            if not keypoints or len(keypoints) < 3:
-                return [0, 0, 0, 0]
-
-            # Extract visible keypoint positions
-            visible_points = []
-            for i in range(0, len(keypoints), 3):
-                x, y, visibility = keypoints[i], keypoints[i + 1], keypoints[i + 2]
-                if visibility == 2:  # Visible
-                    visible_points.append((x, y))
-
-            if len(visible_points) < 3:
-                # Fallback to standard bbox
-                bbox = pedestrian.bounding_box
-                transform = pedestrian.get_transform()
-
-                velocity = pedestrian.get_velocity()
-                dt = 1.0 / 30.0
-
-                predicted_location = carla.Location(
-                    x=transform.location.x + velocity.x * dt,
-                    y=transform.location.y + velocity.y * dt,
-                    z=transform.location.z + velocity.z * dt
-                )
-
-                corners_3d = [
-                    carla.Location(
-                        x=predicted_location.x + (x * bbox.extent.x),
-                        y=predicted_location.y + (y * bbox.extent.y),
-                        z=predicted_location.z + (z * bbox.extent.z)
-                    )
-                    for x in [-1, 1] for y in [-1, 1] for z in [-1, 1]
-                ]
-
-                corners_2d = []
-                for corner in corners_3d:
-                    x_img, y_img, visible = self._world_to_camera(corner)
-                    if visible:
-                        corners_2d.append((x_img, y_img))
-
-                if not corners_2d:
-                    return [0, 0, 0, 0]
-
-                visible_points = corners_2d
-
-            # Calculate tight bbox from visible points
-            x_coords = [p[0] for p in visible_points]
-            y_coords = [p[1] for p in visible_points]
-
-            # Small padding
-            padding = 5
-
-            x_min = max(0, min(x_coords) - padding)
-            y_min = max(0, min(y_coords) - padding)
-            x_max = min(self.width, max(x_coords) + padding)
-            y_max = min(self.height, max(y_coords) + padding)
-
-            return [x_min, y_min, x_max, y_max]
-
-        except Exception as e:
-            return [0, 0, 0, 0]
-
     def _get_sidewalk_spawn_points_for_crossers(self, world: carla.World, num_crossers: int) -> List[carla.Transform]:
         """
         Spawn potential crossers on SIDEWALKS along ego route
         """
-        world_map = world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
 
         ego_wp = world_map.get_waypoint(ego_location, project_to_road=True,
@@ -936,7 +959,7 @@ class FreeDriveFrontCamScenario:
         """
         Spawn pedestrians VERY CLOSE to ego (5-15m) for immediate visibility
         """
-        world_map = world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
 
         ego_wp = world_map.get_waypoint(ego_location, project_to_road=True,
@@ -1027,7 +1050,7 @@ class FreeDriveFrontCamScenario:
         # Now verify pedestrian is actually in the road, not on sidewalk
         try:
             ped_location = ped_state.actor.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             # Get the waypoint at pedestrian's location
             waypoint = world_map.get_waypoint(ped_location,
@@ -1180,9 +1203,96 @@ class FreeDriveFrontCamScenario:
             return False
 
     # Fix: Stable crossing detection in _capture_frame_labels method
-    def _capture_frame_labels(self, frame_id: int):
-        """Capture labels ONLY for truly visible pedestrians"""
+    def _projected_ped_box(self, pedestrian: carla.Actor) -> Optional[List[float]]:
+        """Full projected 3D bounding box of a walker (all corners in front of the
+        camera, clipped to the image). Used to match instance-segmentation blobs."""
+        try:
+            bb = pedestrian.bounding_box
+            corners = bb.get_world_vertices(pedestrian.get_transform())
+        except Exception:
+            return None
+        cam_tf = self.camera.get_transform()
+        cam_loc = cam_tf.location
+        fwd, right, up = cam_tf.get_forward_vector(), cam_tf.get_right_vector(), cam_tf.get_up_vector()
+        f = (self.width / 2.0) / math.tan(math.radians(self.fov) / 2.0)
+        us, vs = [], []
+        for c in corners:
+            rx, ry, rz = c.x - cam_loc.x, c.y - cam_loc.y, c.z - cam_loc.z
+            z = rx * fwd.x + ry * fwd.y + rz * fwd.z
+            if z <= 0.1:
+                continue
+            x = rx * right.x + ry * right.y + rz * right.z
+            y = rx * up.x + ry * up.y + rz * up.z
+            us.append(x * f / z + self.width / 2.0)
+            vs.append(-y * f / z + self.height / 2.0)
+        if not us:
+            return None
+        x1, x2 = max(0.0, min(us)), min(float(self.width), max(us))
+        y1, y2 = max(0.0, min(vs)), min(float(self.height), max(vs))
+        if x2 - x1 < 1 or y2 - y1 < 1:
+            return None
+        return [x1, y1, x2, y2]
+
+    def _sensor_visibility(self, iseg_image) -> Dict[int, Tuple[int, Optional[List[int]], float]]:
+        """-> {walker_actor_id: (visible_px, bbox_visible, visibility_ratio)} for all
+        tracked pedestrians, computed from what the instance-segmentation camera
+        actually rendered in this frame."""
+        cand = {}
+        for ped_state in self._ped_states:
+            actor = ped_state.actor
+            if actor is None or not actor.is_alive:
+                continue
+            box = self._projected_ped_box(actor)
+            if box is not None:
+                cand[actor.id] = box
+
+        blobs = _pedestrian_blobs(iseg_image)
+        for key, (_n, blob_box) in blobs.items():
+            self._iseg_seen[key] += 1
+            for aid, box in cand.items():
+                iou = _box_iou(blob_box, box)
+                if iou > 0.05:
+                    self._iseg_votes[key][aid] += iou
+
+        owned = defaultdict(list)  # actor_id -> instance keys
+        for key in blobs:
+            votes = self._iseg_votes.get(key)
+            if not votes:
+                continue
+            aid, score = max(votes.items(), key=lambda kv: kv[1])
+            if score / self._iseg_seen[key] >= self._iseg_min_mean_iou:
+                owned[aid].append(key)
+
+        result = {}
+        for aid, box in cand.items():
+            keys = [k for k in owned.get(aid, []) if _box_iou(blobs[k][1], box) > 0.0]
+            vis_px = int(sum(blobs[k][0] for k in keys))
+            if keys:
+                bx = np.array([blobs[k][1] for k in keys])
+                bbox_vis = [int(bx[:, 0].min()), int(bx[:, 1].min()), int(bx[:, 2].max()), int(bx[:, 3].max())]
+            else:
+                bbox_vis = None
+            area = max((box[2] - box[0]) * (box[3] - box[1]), 1.0)
+            result[aid] = (vis_px, bbox_vis, vis_px / area)
+        return result
+
+    def _capture_frame_labels(self, frame_id: int, iseg_image=None):
+        """Capture labels ONLY for pedestrians visible from the camera.
+
+        With an instance-segmentation frame (default) a pedestrian is visible when
+        at least `min_visible_px` of its pixels are rendered AND they cover at
+        least `min_visible_ratio` of its projected box, i.e. occlusion by
+        buildings, vehicles, poles, other pedestrians... is taken into account.
+        Without it (sensor disabled or frame missing) the old geometric
+        heuristic (frustum + box size, no occlusion) is used."""
         ego_location = self.vehicle.get_location()
+
+        sensor_vis = None
+        if iseg_image is not None:
+            try:
+                sensor_vis = self._sensor_visibility(iseg_image)
+            except Exception as e:
+                print(f"[scenario] Warning: instance-segmentation visibility failed ({e}); using heuristic")
 
         for ped_state in self._ped_states:
             try:
@@ -1193,8 +1303,14 @@ class FreeDriveFrontCamScenario:
                 ped_location = pedestrian.get_location()
                 distance_to_ego = ped_location.distance(ego_location)
 
-                # ===== CRITICAL: Enhanced visibility check =====
-                visible = self._is_pedestrian_truly_visible(pedestrian)
+                # ===== Visibility from the sensor's point of view =====
+                bbox_visible, visible_px, visibility_ratio = None, -1, -1.0
+                if sensor_vis is not None:
+                    visible_px, bbox_visible, visibility_ratio = sensor_vis.get(pedestrian.id, (0, None, 0.0))
+                    visible = (visible_px >= self.min_visible_px and
+                               visibility_ratio >= self.min_visible_ratio)
+                else:
+                    visible = self._is_pedestrian_truly_visible(pedestrian)
 
                 if not visible:
                     continue  # Skip this pedestrian completely
@@ -1215,14 +1331,15 @@ class FreeDriveFrontCamScenario:
                 skeleton_keypoints = self._generate_skeleton_keypoints(pedestrian)
 
                 # Crossing detection
-                is_currently_crossing = self._is_pedestrian_crossing_stable(ped_state)
+                is_currently_crossing = self._is_pedestrian_on_driving_lane(ped_state)
+
                 crossing = 1 if is_currently_crossing else 0
 
                 # Debug output every 30 frames (ablation diagnostics)
                 if frame_id % 30 == 0 and ped_state.behavior_type in (
                         "potential_crosser", "mid_road_jaywalker"):
                     try:
-                        _wp = self.world.get_map().get_waypoint(
+                        _wp = self._get_map().get_waypoint(
                             ped_state.actor.get_location(),
                             project_to_road=False, lane_type=carla.LaneType.Any)
                         _lane = _wp.lane_type if _wp else "None"
@@ -1255,7 +1372,10 @@ class FreeDriveFrontCamScenario:
                     behavior_type=ped_state.behavior_type,
                     distance_to_ego=distance_to_ego,
                     visible=True,  # Only save if truly visible
-                    crossing_point=crossing_point_for_label
+                    crossing_point=crossing_point_for_label,
+                    bbox_visible=bbox_visible,
+                    visible_px=int(visible_px),
+                    visibility_ratio=round(float(visibility_ratio), 4),
                 )
 
                 self.labels.append(label)
@@ -1269,7 +1389,7 @@ class FreeDriveFrontCamScenario:
     #     """Check if pedestrian is ACTUALLY in the road and crossing"""
     #     try:
     #         ped_location = ped_state.actor.get_location()
-    #         world_map = self.world.get_map()
+    #         world_map = self._get_map()
     #
     #         # Get waypoint at pedestrian's exact location WITHOUT projection
     #         waypoint = world_map.get_waypoint(
@@ -1306,6 +1426,22 @@ class FreeDriveFrontCamScenario:
     # ==============================================================================
     # STEP 4: Updated crossing detection
     # ==============================================================================
+    def _is_pedestrian_on_driving_lane(self, ped_state: PedState) -> bool:
+        ped_location = ped_state.actor.get_location()
+        waypoint = self._get_map().get_waypoint(
+            ped_location,
+            project_to_road=True,
+            lane_type=carla.LaneType.Driving
+        )
+        if waypoint is None:
+            return False
+
+        distance_to_lane_center = math.hypot(
+            ped_location.x - waypoint.transform.location.x,
+            ped_location.y - waypoint.transform.location.y
+        )
+        road_edge_with_margin = waypoint.lane_width / 2 + 0.20
+        return distance_to_lane_center <= road_edge_with_margin
 
     def _is_pedestrian_crossing_stable(self, ped_state: PedState) -> bool:
         """
@@ -1313,7 +1449,7 @@ class FreeDriveFrontCamScenario:
         """
         try:
             ped_location = ped_state.actor.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             # Check actual lane type
             actual_wp = world_map.get_waypoint(
@@ -1513,6 +1649,20 @@ class FreeDriveFrontCamScenario:
                 print("[scenario] Warning: No visible pedestrians in any frame!")
                 return
 
+            # crossing_point must be constant per pedestrian track. During capture
+            # it is only known once crossing starts, so earlier frames of the same
+            # pedestrian carried first_visible_frame instead. Back-fill it here:
+            # first frame labelled crossing=1, else the first visible frame.
+            track_crossing_point = {}
+            for label in sorted(visible_labels, key=lambda l: l.frame_id):
+                pid = label.pedestrian_id
+                if pid not in track_crossing_point:
+                    track_crossing_point[pid] = [label.frame_id, False]
+                if label.crossing == 1 and not track_crossing_point[pid][1]:
+                    track_crossing_point[pid] = [label.frame_id, True]
+            for label in visible_labels:
+                label.crossing_point = track_crossing_point[label.pedestrian_id][0]
+
             # Save as JSON
             json_file = output_dir / "labels.json"
             with open(json_file, 'w') as f:
@@ -1529,7 +1679,9 @@ class FreeDriveFrontCamScenario:
                     'video_id', 'frame_id', 'pedestrian_id',
                     'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                     'crossing', 'crossing_point',  # NEW: crossing_point after crossing
-                    'behavior_type', 'distance_to_ego', 'visible'
+                    'behavior_type', 'distance_to_ego', 'visible',
+                    'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                    'visible_px', 'visibility_ratio'
                 ]
 
                 # Add skeleton keypoint headers
@@ -1545,7 +1697,9 @@ class FreeDriveFrontCamScenario:
                         label.bbox[0], label.bbox[1], label.bbox[2], label.bbox[3],
                         label.crossing, label.crossing_point,  # NEW: include crossing_point
                         label.behavior_type,
-                        round(label.distance_to_ego, 2), label.visible
+                        round(label.distance_to_ego, 2), label.visible,
+                        *(label.bbox_visible or ['', '', '', '']),
+                        label.visible_px, label.visibility_ratio
                     ]
 
                     row.extend(label.skeleton_keypoints)
@@ -1584,7 +1738,7 @@ class FreeDriveFrontCamScenario:
         never_crossed_count = len(ped_crossing_points) - crossed_count
 
         crossing_frames = [p['crossing_point'] for p in ped_crossing_points.values()
-                           if p['ever_crossed'] and p['crossing_point'] > 0]
+                           if p['ever_crossed'] and p['crossing_point'] >= 0]
 
         avg_crossing_frame = sum(crossing_frames) / len(crossing_frames) if crossing_frames else 0
 
@@ -1598,7 +1752,7 @@ class FreeDriveFrontCamScenario:
     def _get_ego_route_waypoints(self, distance_ahead: float = 200.0) -> List[carla.Waypoint]:
         """Get the planned route waypoints for the ego vehicle"""
         waypoints = []
-        world_map = self.world.get_map()
+        world_map = self._get_map()
 
         # Start from ego position
         ego_loc = self.vehicle.get_location()
@@ -1633,7 +1787,7 @@ class FreeDriveFrontCamScenario:
                                                                   ['firetruck', 'ambulance', 'police', 'garbage',
                                                                    'carlacola'])]
 
-        spawn_points = world.get_map().get_spawn_points()
+        spawn_points = self._get_map().get_spawn_points()
         if not spawn_points:
             return
 
@@ -1743,7 +1897,7 @@ class FreeDriveFrontCamScenario:
 
     def _find_sidewalk_spawn_points_along_route(self, world: carla.World, num_points: int) -> List[carla.Transform]:
         """Find sidewalk spawn points closer to road edge"""
-        world_map = world.get_map()
+        world_map = self._get_map()
         spawn_points: List[carla.Transform] = []
         seen = set()
 
@@ -1823,7 +1977,7 @@ class FreeDriveFrontCamScenario:
 
     def _find_sidewalk_spawn_points(self, world: carla.World, num_points: int) -> List[carla.Transform]:
         """Fallback method for finding sidewalk spawn points"""
-        world_map = world.get_map()
+        world_map = self._get_map()
         spawn_points: List[carla.Transform] = []
         seen = set()
 
@@ -1980,7 +2134,7 @@ class FreeDriveFrontCamScenario:
 
     def _get_crossing_spawn_points(self, world: carla.World, num_crossers: int) -> List[carla.Transform]:
         """Get spawn points at crossing positions (no teleporting needed)"""
-        world_map = world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
 
         ego_wp = world_map.get_waypoint(ego_location, project_to_road=True,
@@ -2102,40 +2256,44 @@ class FreeDriveFrontCamScenario:
 
         results = self.client.apply_batch_sync(spawn_commands, True)
 
-        walkers_spawned = []
-        actual_crosser_indices = []
-
+        candidate_walkers = []  # (walker, is_crosser)
         for i, result in enumerate(results):
             if not result.error:
                 walker = world.get_actor(result.actor_id)
                 if walker:
-                    walkers_spawned.append(walker)
                     self.walkers.append(walker)
-                    if i in crosser_indices:
-                        actual_crosser_indices.append(len(walkers_spawned) - 1)
-
-        print(f"[scenario] Spawned {len(walkers_spawned)} walkers ({len(actual_crosser_indices)} potential crossers)")
+                    candidate_walkers.append((walker, i in crosser_indices))
 
         # Spawn controllers
         controller_commands = []
-        for walker in walkers_spawned:
-            controller_commands.append(cmd.SpawnActor(controller_bp, carla.Transform(), walker))
+        for walker, _ in candidate_walkers:
+            controller_commands.append(cmd.SpawnActor(controller_bp, carla.Transform(), walker.id))
 
         controller_results = self.client.apply_batch_sync(controller_commands, True)
 
+        # Keep walker <-> controller pairs aligned. Previously a failed controller
+        # shifted every following controller onto the wrong walker (zip()).
+        walkers_spawned = []
         controllers_spawned = []
-        for i, result in enumerate(controller_results):
-            if not result.error and i < len(walkers_spawned):
-                controller = world.get_actor(result.actor_id)
-                if controller:
-                    self.walker_controllers.append(controller)
-                    controllers_spawned.append(controller)
+        actual_crosser_indices = []
+        for (walker, is_crosser), result in zip(candidate_walkers, controller_results):
+            controller = None if result.error else world.get_actor(result.actor_id)
+            if controller is None:
+                continue  # walker stays in self.walkers and is destroyed in cleanup
+            self.walker_controllers.append(controller)
+            walkers_spawned.append(walker)
+            controllers_spawned.append(controller)
+            if is_crosser:
+                actual_crosser_indices.append(len(walkers_spawned) - 1)
+
+        print(f"[scenario] Spawned {len(walkers_spawned)} walkers ({len(actual_crosser_indices)} potential crossers)")
 
         # Physics settling
         for _ in range(10):
             self.world.tick()
 
         # Assign behaviors
+        first_state_idx = len(self._ped_states)
         behaviors = self._assign_pedestrian_behaviors_with_crosser_info(
             walkers_spawned, controllers_spawned, actual_crosser_indices
         )
@@ -2145,7 +2303,7 @@ class FreeDriveFrontCamScenario:
         print(f"[scenario] ✓ Verified: {crosser_count} pedestrians marked as potential_crosser")
 
         # Initialize all pedestrians
-        world_map = world.get_map()
+        world_map = self._get_map()
 
         for i, (walker, controller) in enumerate(zip(walkers_spawned, controllers_spawned)):
             try:
@@ -2179,8 +2337,8 @@ class FreeDriveFrontCamScenario:
 
                 # Mark potential crossers
                 if is_potential_crosser:
-                    self._ped_states[i].behavior_type = "potential_crosser"
-                    self._ped_states[i].params.desired_speed = speed
+                    self._ped_states[first_state_idx + i].behavior_type = "potential_crosser"
+                    self._ped_states[first_state_idx + i].params.desired_speed = speed
                     # print(f"[scenario] Ped {i + 1} marked as potential crosser, walking on sidewalk")
 
             except Exception as e:
@@ -2194,7 +2352,7 @@ class FreeDriveFrontCamScenario:
         """
         Spawn crossers DIRECTLY in the road (not at edge)
         """
-        world_map = world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
 
         ego_wp = world_map.get_waypoint(ego_location, project_to_road=True,
@@ -2253,7 +2411,7 @@ class FreeDriveFrontCamScenario:
 
         print(f"[scenario] Spawning {num_jaywalkers} mid-road jaywalkers...")
 
-        world_map = world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
         ego_wp = world_map.get_waypoint(ego_location, project_to_road=True,
                                         lane_type=carla.LaneType.Driving)
@@ -2316,13 +2474,14 @@ class FreeDriveFrontCamScenario:
                 # Physics settle
                 world.tick()
 
-                # Calculate crossing destination (opposite side of road)
-                target_distance = self.rng.uniform(6.0, 10.0)
-                target_loc = road_wp.transform.location + carla.Location(
-                    x=right_vec.x * target_distance * (-start_side),
-                    y=right_vec.y * target_distance * (-start_side),
-                    z=0.5
-                )
+                # Calculate crossing destination: sidewalk in the direction the
+                # walker faces (spawn yaw += 90*start_side == right_vec*start_side).
+                # The old target was on the opposite side (-start_side), so the
+                # walker was spawned facing away from where it had to go.
+                target_loc = self._far_side_target(
+                    road_wp,
+                    carla.Vector3D(right_vec.x * start_side, right_vec.y * start_side, 0),
+                    fallback_dist=self.rng.uniform(6.0, 10.0))
 
                 # Set crossing vector
                 crossing_vec = carla.Vector3D(
@@ -2352,8 +2511,9 @@ class FreeDriveFrontCamScenario:
                 else:  # distracted
                     crossing_speed = self.rng.uniform(0.9, 1.4)
 
-                # Create ped state
-                ped_id = len(self._ped_states) + 1
+                # Create ped state (shared counter -> ids never collide)
+                ped_id = self.next_pedestrian_id
+                self.next_pedestrian_id += 1
                 ped_state = PedState(
                     actor=walker,
                     ctrl=controller,
@@ -2496,6 +2656,28 @@ class FreeDriveFrontCamScenario:
 
             return location
 
+    def _far_side_target(self, road_wp, direction: carla.Vector3D, fallback_dist: float) -> carla.Location:
+        """Walk from the lane centre along `direction` until the first sidewalk
+        after the carriageway and return a point 1 m onto it. Falls back to a
+        fixed offset when no sidewalk is found within 30 m."""
+        origin = road_wp.transform.location
+        world_map = self._get_map()
+        seen_road = False
+        step = 0.5
+        d = 0.0
+        while d < 30.0:
+            d += step
+            probe = carla.Location(x=origin.x + direction.x * d, y=origin.y + direction.y * d, z=origin.z)
+            wp = world_map.get_waypoint(probe, project_to_road=False, lane_type=carla.LaneType.Any)
+            lane = wp.lane_type if wp else None
+            if lane == carla.LaneType.Driving:
+                seen_road = True
+            elif seen_road and lane == carla.LaneType.Sidewalk:
+                d += 1.0
+                return carla.Location(x=origin.x + direction.x * d, y=origin.y + direction.y * d, z=origin.z + 0.5)
+        return carla.Location(x=origin.x + direction.x * fallback_dist,
+                              y=origin.y + direction.y * fallback_dist, z=origin.z + 0.5)
+
     def _assign_pedestrian_behaviors_with_crosser_info(self, walkers, controllers, crosser_indices):
         """Assign behaviors knowing which ones are crossers"""
         behaviors = []
@@ -2515,14 +2697,16 @@ class FreeDriveFrontCamScenario:
             if i in crosser_indices:
                 behavior = "potential_crosser"  # trigger tag (unchanged downstream)
                 # ----- LAYER 2: behavioural type assignment among crossers -----
-                # 50% normal / 25% sudden / 25% jaywalk when enabled; all normal otherwise.
+                # Split taken from --sudden_crossing_ratio / --jaywalking_ratio
+                # (default 25% / 25%, rest normal); all normal when L2 is disabled.
                 if self.enable_layer2_behavior:
+                    _normal_w = max(0.0, 1.0 - self.sudden_crossing_ratio - self.jaywalking_ratio)
                     crossing_subtype = self.rng.choices(
                         ["normal_crosser", "sudden_crossing", "jaywalking"],
-                        weights=[0.50, 0.25, 0.25], k=1
+                        weights=[_normal_w, self.sudden_crossing_ratio, self.jaywalking_ratio], k=1
                     )[0]
             else:
-                behavior = self.rng.choice(["normal", "distracted"])
+                behavior = "distracted" if self.rng.random() < self.distracted_ped_ratio else "normal"
 
             behaviors.append(behavior)
 
@@ -2566,13 +2750,17 @@ class FreeDriveFrontCamScenario:
         if group_id is None or getattr(ped_state, "is_group_leader", False):
             return True
         # follower: wait for the leader of the same group to be crossing
+        # (or to have already crossed - otherwise followers waited forever)
         for s in self._ped_states:
             if getattr(s, "crossing_group", None) == group_id and getattr(s, "is_group_leader", False):
+                if not s.actor.is_alive:
+                    return True
                 return s.phase == "crossing" or s.behavior_state in (
                     PedestrianBehaviorState.CROSSING_ROAD,
                     PedestrianBehaviorState.SUDDEN_CROSSING,
                     PedestrianBehaviorState.JAYWALKING,
                     PedestrianBehaviorState.RUNNING_ACROSS,
+                    PedestrianBehaviorState.FINISHED_CROSSING,
                 )
         return True  # leader missing (e.g. finished) -> don't block
 
@@ -2625,8 +2813,10 @@ class FreeDriveFrontCamScenario:
                     if self._is_pedestrian_crossing_stable(ped_state):
                         return True
 
-                    # Also check if very close and moving
-                    if distance < 8.0:
+                    # Also check if very close, moving and (nearly) in our lane.
+                    # With check_width=5 m this used to brake for people walking
+                    # along the sidewalk next to the car.
+                    if distance < 8.0 and lateral_distance < 2.0:
                         ped_velocity = ped_state.actor.get_velocity()
                         ped_speed = math.sqrt(ped_velocity.x ** 2 + ped_velocity.y ** 2)
                         if ped_speed > 0.3:
@@ -2665,7 +2855,7 @@ class FreeDriveFrontCamScenario:
         """
         Crossing behavior + continuous walking after crossing
         """
-        world_map = self.world.get_map()
+        world_map = self._get_map()
         ego_location = self.vehicle.get_location()
 
         for ped_state in self._ped_states:
@@ -2715,8 +2905,12 @@ class FreeDriveFrontCamScenario:
 
                     ped_state.stuck_counter = 0
 
-                # ====== POTENTIAL CROSSERS ======
-                if ped_state.behavior_type == "potential_crosser":
+                # ====== POTENTIAL CROSSERS + MID-ROAD JAYWALKERS ======
+                # Mid-road jaywalkers start in CROSSING_ROAD with their AI controller
+                # stopped. They used to fall through to the "normal walker" branch,
+                # so nobody ever drove them: they stood in the lane (and the ego
+                # braked for them) until the stuck-restart sent them along the road.
+                if ped_state.behavior_type in ("potential_crosser", "mid_road_jaywalker"):
 
                     # Decision to cross
                     if ped_state.behavior_state == PedestrianBehaviorState.WALKING_SIDEWALK:
@@ -2756,12 +2950,12 @@ class FreeDriveFrontCamScenario:
                                     dot = to_walker.x * right_vec.x + to_walker.y * right_vec.y
                                     side = 1 if dot > 0 else -1
 
-                                    # Destination - MUCH FURTHER (8m past road center)
-                                    final_dest = road_wp.transform.location + carla.Location(
-                                        x=right_vec.x * 8.0 * (-side),  # Changed from 6.0 to 8.0
-                                        y=right_vec.y * 8.0 * (-side),
-                                        z=0.5
-                                    )
+                                    # Destination: the sidewalk on the far side of the road
+                                    # (fixed 8 m ended mid-road on multi-lane roads)
+                                    final_dest = self._far_side_target(
+                                        road_wp,
+                                        carla.Vector3D(right_vec.x * (-side), right_vec.y * (-side), 0),
+                                        fallback_dist=8.0)
 
                                     ped_state.crossing_destination = final_dest
 
@@ -2821,8 +3015,22 @@ class FreeDriveFrontCamScenario:
 
                         distance_to_dest = walker_loc.distance(ped_state.crossing_destination)
 
-                        # Finish only if: on sidewalk AND reached destination
-                        if current_wp and current_wp.lane_type == carla.LaneType.Sidewalk and distance_to_dest < 1.5:
+                        # Finished once the destination is reached or passed. The old
+                        # rule also required the destination to be a Sidewalk lane;
+                        # when the fixed 8 m offset landed on a lane/building the
+                        # pedestrian walked along crossing_vector forever.
+                        passed_dest = False
+                        if ped_state.crossing_vector is not None:
+                            to_dest_x = ped_state.crossing_destination.x - walker_loc.x
+                            to_dest_y = ped_state.crossing_destination.y - walker_loc.y
+                            passed_dest = (to_dest_x * ped_state.crossing_vector.x +
+                                           to_dest_y * ped_state.crossing_vector.y) < 0
+                        if not hasattr(ped_state, 'crossing_start_frame'):
+                            ped_state.crossing_start_frame = frame_count
+                        crossing_timeout = (frame_count - ped_state.crossing_start_frame) > 20 * self.fps
+                        on_road = (current_wp is not None and
+                                   current_wp.lane_type == carla.LaneType.Driving)
+                        if distance_to_dest < 1.5 or (passed_dest and not on_road) or crossing_timeout:
                             # Check if this was a retreat
                             if hasattr(ped_state, 'is_retreating') and ped_state.is_retreating:
                                 print(
@@ -2863,7 +3071,7 @@ class FreeDriveFrontCamScenario:
                                     not hasattr(ped_state, 'is_retreating')):
 
                                 # Check how far across the road they are
-                                world_map = self.world.get_map()
+                                world_map = self._get_map()
                                 current_wp = world_map.get_waypoint(walker_loc, project_to_road=True,
                                                                     lane_type=carla.LaneType.Driving)
 
@@ -3000,6 +3208,8 @@ class FreeDriveFrontCamScenario:
                 )
 
                 for vehicle in self.other_vehicles + [self.vehicle]:
+                    if vehicle is None or not vehicle.is_alive:
+                        continue
                     vehicle_loc = vehicle.get_location()
                     vehicle_vel = vehicle.get_velocity()
 
@@ -3008,19 +3218,22 @@ class FreeDriveFrontCamScenario:
 
                     # Predict vehicle position 0.5 seconds ahead
                     vehicle_speed = math.sqrt(vehicle_vel.x ** 2 + vehicle_vel.y ** 2)
-                    if vehicle_speed > 0.1:
+                    if vehicle_speed > 0.5:
                         predicted_vehicle_loc = carla.Location(
                             x=vehicle_loc.x + vehicle_vel.x * 0.5,
                             y=vehicle_loc.y + vehicle_vel.y * 0.5,
                             z=vehicle_loc.z
                         )
                         predicted_distance = predicted_vehicle_loc.distance(check_location)
+                        # Danger zone: moving vehicle within 3m (current or predicted)
+                        if current_distance < 3.0 or predicted_distance < 3.0:
+                            return True
                     else:
-                        predicted_distance = current_distance
-
-                    # Danger zone: vehicle within 3m (current or predicted)
-                    if current_distance < 3.0 or predicted_distance < 3.0:
-                        return True
+                        # A stopped vehicle (e.g. the ego braking for this very
+                        # pedestrian) only blocks if it physically occupies the path;
+                        # the old 3 m rule made ped and ego wait for each other forever.
+                        if current_distance < 1.5:
+                            return True
 
             return False
 
@@ -3430,7 +3643,7 @@ class FreeDriveFrontCamScenario:
 
     def _safe_spawn_ego(self, world: carla.World, vehicle_bp) -> Optional[carla.Actor]:
         """Safe ego vehicle spawning away from traffic lights"""
-        spawn_points = world.get_map().get_spawn_points()
+        spawn_points = self._get_map().get_spawn_points()
         if not spawn_points:
             return None
 
@@ -3506,6 +3719,26 @@ class FreeDriveFrontCamScenario:
 
         return None
 
+    @staticmethod
+    def _get_frame_data(data_queue, frame: int, timeout: float):
+        """Pop items from a sensor queue until the one for `frame` is found.
+        Older items are discarded. Returns None if it does not arrive in time."""
+        from queue import Empty
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            try:
+                data = data_queue.get(timeout=remaining)
+            except Empty:
+                return None
+            if data.frame == frame:
+                return data
+            if data.frame > frame:
+                # Should not happen in synchronous mode; keep it rather than lose it
+                return data
+
     def _driver_eye_transform(self) -> carla.Transform:
         """Camera transform for driver's perspective"""
         return carla.Transform(
@@ -3575,6 +3808,27 @@ class FreeDriveFrontCamScenario:
             print(f"[scenario] Error setting up DVS camera: {e}")
             return None
 
+    def _setup_instance_seg_camera(self, bp_lib, vehicle) -> Optional[carla.Actor]:
+        """Instance segmentation camera with exactly the RGB camera's pose,
+        resolution and FOV, so its pixels line up 1:1 with the saved images."""
+        try:
+            bp = bp_lib.find('sensor.camera.instance_segmentation')
+            bp.set_attribute('image_size_x', str(self.width))
+            bp.set_attribute('image_size_y', str(self.height))
+            bp.set_attribute('fov', str(self.fov))
+            bp.set_attribute('sensor_tick', '0.0')
+            cam = self.world.spawn_actor(
+                bp, self._driver_eye_transform(), attach_to=vehicle,
+                attachment_type=carla.AttachmentType.Rigid
+            )
+            print(f"[scenario] Instance segmentation camera configured (occlusion-aware visibility, "
+                  f"min_visible_px={self.min_visible_px}, min_visible_ratio={self.min_visible_ratio})")
+            return cam
+        except Exception as e:
+            print(f"[scenario] WARNING: instance segmentation camera unavailable ({e}); "
+                  f"falling back to geometric visibility WITHOUT occlusion")
+            return None
+
     def _save_lidar_frame(self, lidar_data, frame_idx: int, output_dir: Path):
         """Save LiDAR point cloud data"""
         try:
@@ -3598,12 +3852,16 @@ class FreeDriveFrontCamScenario:
             dvs_dir = output_dir / "dvs"
             dvs_dir.mkdir(exist_ok=True)
 
-            dvs_events = np.frombuffer(dvs_data.raw_data, dtype=np.dtype([
+            dvs_dtype = np.dtype([
                 ('x', np.uint16),
                 ('y', np.uint16),
                 ('t', np.int64),
                 ('pol', np.bool_)
-            ]))
+            ])
+            if dvs_data is None:  # no events in this frame
+                dvs_events = np.zeros(0, dtype=dvs_dtype)
+            else:
+                dvs_events = np.frombuffer(dvs_data.raw_data, dtype=dvs_dtype)
 
             npz_file = dvs_dir / f"{frame_idx:06d}.npz"
             np.savez_compressed(
@@ -3637,6 +3895,12 @@ class FreeDriveFrontCamScenario:
                     "channels": self.lidar_channels if self.enable_lidar else None,
                     "range": self.lidar_range if self.enable_lidar else None,
                     "points_per_second": self.lidar_points_per_second if self.enable_lidar else None,
+                },
+                "visibility": {
+                    "method": ("instance_segmentation" if self.iseg_camera is not None
+                               else "geometric_heuristic"),
+                    "min_visible_px": self.min_visible_px,
+                    "min_visible_ratio": self.min_visible_ratio,
                 },
                 "dvs": {
                     "enabled": self.enable_dvs,
@@ -3674,7 +3938,8 @@ class FreeDriveFrontCamScenario:
             sensors = [
                 ('camera', self.camera),
                 ('lidar', self.lidar),
-                ('dvs_camera', self.dvs_camera)
+                ('dvs_camera', self.dvs_camera),
+                ('iseg_camera', self.iseg_camera)
             ]
 
             for name, sensor in sensors:
@@ -3743,16 +4008,47 @@ class FreeDriveFrontCamScenario:
                 except Exception as e:
                     print(f"[cleanup] Ego error: {e}")
 
+            for actor in self.extra_actors:
+                try:
+                    if actor and actor.is_alive:
+                        actor.destroy()
+                except Exception:
+                    pass
+
+            # Leave the server in asynchronous mode. Previously it stayed in
+            # synchronous mode with nobody ticking: the client-side actor snapshot
+            # went stale (the batch reload then tried to destroy already destroyed
+            # actors -> "failed to destroy actor ... not found") and the next
+            # load_world/reload_world ran against a frozen synchronous world.
+            if self.world is not None:
+                try:
+                    self.world.tick()  # flush the destroy commands
+                except Exception:
+                    pass
+                try:
+                    settings = self.world.get_settings()
+                    settings.synchronous_mode = False
+                    settings.fixed_delta_seconds = None
+                    self.world.apply_settings(settings)
+                    print("[cleanup] World switched back to asynchronous mode")
+                except Exception as e:
+                    print(f"[cleanup] Could not restore async mode: {e}")
+
             # === PHASE 5: Clear References (No ticks!) ===
             print("[cleanup] Clearing references...")
             self.camera = None
             self.lidar = None
             self.dvs_camera = None
+            self.iseg_camera = None
+            self._iseg_votes.clear()
+            self._iseg_seen.clear()
             self.vehicle = None
             self.walker_controllers.clear()
             self.walkers.clear()
             self.other_vehicles.clear()
+            self.extra_actors.clear()
             self._ped_states.clear()
+            self._map = None
 
             # Clear frame buffers
             if hasattr(self, 'rgb_frames'):
@@ -3878,7 +4174,7 @@ class FreeDriveFrontCamScenario:
                 return
 
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
             if not ego_wp:
@@ -3981,7 +4277,7 @@ class FreeDriveFrontCamScenario:
 
             selected_bike_bp = self.rng.choice(available_bikes)
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
             if not ego_wp:
@@ -4026,7 +4322,7 @@ class FreeDriveFrontCamScenario:
                 return
 
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
             if not ego_wp:
@@ -4067,7 +4363,7 @@ class FreeDriveFrontCamScenario:
                 return
 
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4113,7 +4409,7 @@ class FreeDriveFrontCamScenario:
 
         try:
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4171,7 +4467,7 @@ class FreeDriveFrontCamScenario:
 
             emergency_bp = self.rng.choice(emergency_bps)
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
 
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
             if not ego_wp:
@@ -4207,7 +4503,7 @@ class FreeDriveFrontCamScenario:
         """Create stalled/broken down vehicle in lane"""
         try:
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4264,7 +4560,7 @@ class FreeDriveFrontCamScenario:
                 return
 
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4305,7 +4601,7 @@ class FreeDriveFrontCamScenario:
         """Simulate debris or obstacle in road"""
         try:
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4327,6 +4623,7 @@ class FreeDriveFrontCamScenario:
                 debris = self.world.try_spawn_actor(debris_bp, carla.Transform(debris_location))
 
                 if debris:
+                    self.extra_actors.append(debris)  # was never destroyed (leaked)
                     print("[scenario] Created debris in road scenario")
             else:
                 print("[scenario] No prop blueprints available for debris")
@@ -4338,7 +4635,7 @@ class FreeDriveFrontCamScenario:
         """Simulate vehicle reversing from driveway or parking spot"""
         try:
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if not ego_wp:
@@ -4395,7 +4692,7 @@ class FreeDriveFrontCamScenario:
 
             # Move along road
             ego_location = self.vehicle.get_location()
-            world_map = self.world.get_map()
+            world_map = self._get_map()
             ego_wp = world_map.get_waypoint(ego_location, project_to_road=True)
 
             if ego_wp:
@@ -4428,7 +4725,8 @@ class FreeDriveFrontCamScenario:
 
             # Load world
             self.world = self._load_town_safely(self.client, self.town, self.fps)
-            current_map_name = self.world.get_map().name.split("/")[-1]
+            self._map = self.world.get_map()  # fetch once per episode
+            current_map_name = self._map.name.split("/")[-1]
 
             # Update scenario config with actual town
             self.scenario_config.town = current_map_name
@@ -4544,6 +4842,11 @@ class FreeDriveFrontCamScenario:
             if self.enable_dvs:
                 self.dvs_camera = self._setup_dvs_camera(bp_lib, self.vehicle)
 
+            # Instance segmentation camera for occlusion-aware visibility
+            if self.occlusion_aware_visibility:
+                self.iseg_camera = self._setup_instance_seg_camera(bp_lib, self.vehicle)
+            iseg_queue = Queue(maxsize=200) if self.iseg_camera else None
+
             # Setup image capture
             image_queue = Queue(maxsize=200)
             lidar_queue = Queue(maxsize=200) if self.enable_lidar else None
@@ -4584,6 +4887,17 @@ class FreeDriveFrontCamScenario:
                 self.lidar.listen(save_lidar_data)
             if self.dvs_camera:
                 self.dvs_camera.listen(save_dvs_data)
+            if self.iseg_camera:
+                def save_iseg(data):
+                    try:
+                        iseg_queue.put_nowait(data)
+                    except Exception:
+                        try:
+                            iseg_queue.get_nowait()
+                            iseg_queue.put_nowait(data)
+                        except Exception:
+                            pass
+                self.iseg_camera.listen(save_iseg)
 
             # Prepare output directory
             out_dir = self._ensure_output_dir(current_map_name)
@@ -4615,46 +4929,50 @@ class FreeDriveFrontCamScenario:
                 # Update pedestrian behaviors
                 self._update_special_pedestrian_behaviors(frame_idx)
 
-                # Get image
-                try:
-                    image = image_queue.get(timeout=2.0)
-                    # LiDAR (optional)
-                    lidar_data = None
-                    if self.enable_lidar and lidar_queue:
-                        try:
-                            lidar_data = lidar_queue.get(timeout=0.1)
-                        except Empty:
-                            pass
-                            # DVS (optional)
-                    dvs_data = None
-                    if self.enable_dvs and dvs_queue:
-                        try:
-                            dvs_data = dvs_queue.get(timeout=0.1)
-                        except Empty:
-                            pass
-
-                    if frame_idx >= 5:
-                        filename = f"{saved_frames:06d}.png"
-                        image.save_to_disk(str(out_dir / filename))
-                        if lidar_data and self.enable_lidar:
-                            self._save_lidar_frame(lidar_data, saved_frames, out_dir)
-
-                        if dvs_data and self.enable_dvs:
-                            self._save_dvs_frame(dvs_data, saved_frames, out_dir)
-
-                        self._capture_frame_labels(saved_frames)
-
-                        # Capture labels only for visible pedestrians
-                        self._capture_frame_labels(saved_frames)
-
-                        saved_frames += 1
-
-                        if saved_frames >= frames_needed:
-                            break
-
-                except Empty:
-                    print(f"[scenario] Warning: No image for frame {frame_idx}")
+                # Get sensor data belonging to THIS simulation frame. Taking the
+                # oldest queued item (as before) meant one late/dropped message
+                # shifted images (and LiDAR/DVS) against the labels for the rest
+                # of the clip; LiDAR/DVS also had only a 0.1 s timeout.
+                image = self._get_frame_data(image_queue, world_frame, timeout=5.0)
+                if image is None:
+                    print(f"[scenario] Warning: No image for frame {frame_idx} (sim frame {world_frame})")
                     continue
+                lidar_data = (self._get_frame_data(lidar_queue, world_frame, timeout=2.0)
+                              if self.lidar and lidar_queue else None)
+                # CARLA's DVS only sends a message when there are events, so a
+                # short timeout; a missing frame is saved as an empty event file.
+                dvs_data = (self._get_frame_data(dvs_queue, world_frame, timeout=0.3)
+                            if self.dvs_camera and dvs_queue else None)
+                iseg_data = (self._get_frame_data(iseg_queue, world_frame, timeout=2.0)
+                             if self.iseg_camera and iseg_queue else None)
+
+                if frame_idx >= 5:
+                    filename = f"{saved_frames:06d}.png"
+                    image.save_to_disk(str(out_dir / filename))
+                    if lidar_data is not None:
+                        self._save_lidar_frame(lidar_data, saved_frames, out_dir)
+                    elif self.lidar:
+                        print(f"[scenario] Warning: no LiDAR data for frame {saved_frames}")
+
+                    if self.dvs_camera:
+                        self._save_dvs_frame(dvs_data, saved_frames, out_dir)
+
+                    if self.iseg_camera and iseg_data is None:
+                        print(f"[scenario] Warning: no instance-segmentation frame for {saved_frames}, "
+                              f"falling back to geometric visibility")
+                    if iseg_data is not None and self.save_instance_segmentation:
+                        iseg_dir = out_dir / "instance_segmentation"
+                        iseg_dir.mkdir(exist_ok=True)
+                        iseg_data.save_to_disk(str(iseg_dir / filename))
+
+                    # Capture labels only for visible pedestrians.
+                    # (This was called twice per frame -> every label duplicated.)
+                    self._capture_frame_labels(saved_frames, iseg_data)
+
+                    saved_frames += 1
+
+                    if saved_frames >= frames_needed:
+                        break
 
                 # Periodic cleanup
                 if frame_idx % 100 == 0:
@@ -4736,6 +5054,13 @@ class FreeDriveFrontCamScenario:
             except Exception as _e:
                 print(f"[scenario] layer_summary dump skipped: {_e}")
 
+            # Completion marker: written last, so a clip interrupted by a CARLA
+            # crash can be told apart from a finished one (see combine step).
+            with open(out_dir / CLIP_COMPLETE_MARKER, "w") as _f:
+                json.dump({"video_id": self.video_id, "frames": saved_frames,
+                           "labels": len(self.labels), "town": current_map_name,
+                           "weather": self.weather_preference, "seed": self.seed}, _f, indent=2)
+
             return out_dir
 
         except Exception as e:
@@ -4743,6 +5068,82 @@ class FreeDriveFrontCamScenario:
             raise
         finally:
             self._cleanup()
+
+
+def _clip_is_complete(clip_dir: Path) -> bool:
+    """A clip is complete when run() reached its end. Clips from before the
+    completion marker existed are accepted when layer_summary.json (written
+    right before it) is present."""
+    return (clip_dir / CLIP_COMPLETE_MARKER).exists() or (clip_dir / "layer_summary.json").exists()
+
+
+def _collect_weather_clips(weather_dir: Path, weather_type: str):
+    """Rebuild the per-weather combined labels from ALL complete clips on disk
+    (<weather_dir>/<Town>/<timestamp>/labels.json).
+
+    Previously only the clips generated by the current process were combined,
+    so a top-up run overwrote <weather>_combined_labels.json with just the new
+    clips, the per-run video_idx restarted at 0 (duplicate video_id values), and
+    a CARLA crash before the end of the weather meant nothing was written."""
+    combined_labels = []
+    videos = []
+    total_frames = 0
+    clip_dirs = sorted(
+        (d for d in weather_dir.glob("*/*") if d.is_dir() and _clip_is_complete(d)),
+        key=lambda d: (d.name, d.parent.name),
+    )
+    for video_idx, clip_dir in enumerate(clip_dirs):
+        info = {}
+        for name in (CLIP_COMPLETE_MARKER, "layer_summary.json", "sensor_metadata.json"):
+            try:
+                with open(clip_dir / name) as f:
+                    info.update(json.load(f))
+            except (OSError, ValueError):
+                pass
+        global_video_id = info.get("video_id", f"{clip_dir.parent.name}_{clip_dir.name}")
+        frames = info.get("frames")
+        if not isinstance(frames, int):
+            frames = sum(1 for _ in clip_dir.glob("*.png"))
+        video_info = {
+            "video_idx": video_idx + 1,
+            "video_id": global_video_id,
+            "output_dir": str(clip_dir),
+            "town": info.get("town", clip_dir.parent.name),
+            "duration": info.get("duration"),
+            "seed": info.get("seed"),
+            "frames": frames,
+            "label_count": 0,
+        }
+        labels_file = clip_dir / "labels.json"
+        if labels_file.exists():
+            with open(labels_file) as f:
+                video_labels = json.load(f)
+            for label in video_labels:
+                label['video_id'] = f"{weather_type}_{video_idx:03d}"
+                label['global_video_id'] = global_video_id
+                label['weather_type'] = weather_type
+                label['video_index'] = video_idx
+                combined_labels.append(label)
+            video_info['label_count'] = len(video_labels)
+        total_frames += frames
+        videos.append(video_info)
+    metadata = {
+        "weather_type": weather_type,
+        "videos": videos,
+        "total_pedestrians": 0,
+        "total_frames": total_frames,
+    }
+    return combined_labels, metadata
+
+
+def _carla_server_alive(host: str, port: int, timeout: float = 10.0) -> bool:
+    try:
+        probe = carla.Client(host, port)
+        probe.set_timeout(timeout)
+        probe.get_server_version()
+        return True
+    except Exception:
+        return False
 
 
 def generate_dataset_batch_sequential(
@@ -4757,12 +5158,24 @@ def generate_dataset_batch_sequential(
         host: str = "localhost",
         port: int = 2000,
         tm_port: int = 8000,
+        reload_every: int = 0,
+        max_consecutive_failures: int = 3,
         **scenario_kwargs
 ):
     """
     Generate dataset with multiple weather conditions sequentially
     Each weather condition gets its own combined annotation file
+
+    reload_every: call client.reload_world() after every N videos (0 = never).
+        It used to be done after EVERY video on top of the load_world() each
+        scenario already performs for its random town; the repeated map loads
+        are what eventually segfaulted the CARLA server (Signal 11 in reload).
+    max_consecutive_failures: after this many failed videos in a row, check
+        whether the CARLA server is still alive and stop the batch if it is
+        not (summary['aborted'] is set) instead of burning through the
+        remaining videos with 2-minute timeouts each.
     """
+    outputs_dir = Path(outputs_dir)
 
     # ===== Ablation reproducibility: honour a fixed seed and town =====
     # Pop before use so they don't collide with the explicit town=/seed= below
@@ -4774,91 +5187,53 @@ def generate_dataset_batch_sequential(
         print(f"[dataset] Reproducible mode: random.seed({ablation_seed}), "
               f"town={ablation_town or 'RANDOM'}")
 
-    # ============================================================================
-    # ★★★ WORLD RELOAD FUNCTION - ADD THIS ENTIRE BLOCK ★★★
-    # ============================================================================
-    def reload_world_safely(client, world, tm_port):
-        """Reload CARLA world to prevent OOM and crashes"""
+    def reload_world_safely(client, tm_port):
+        """Reload CARLA world to release server-side resources"""
         print("\n" + "=" * 80)
         print("[RELOAD] Starting world reload to clear memory...")
         print("=" * 80)
 
-        import carla
-        import time
-        import gc
-
+        world = client.get_world()
         try:
-            # Get all actors
-            actors = world.get_actors()
+            # Make sure we are in async mode so the server ticks by itself and
+            # the actor list below is current (scenario cleanup already
+            # destroyed its own actors; this only catches leftovers).
+            settings = world.get_settings()
+            if settings.synchronous_mode:
+                settings.synchronous_mode = False
+                settings.fixed_delta_seconds = None
+                world.apply_settings(settings)
+            client.get_trafficmanager(tm_port).set_synchronous_mode(False)
+            world.wait_for_tick(10.0)
 
-            # Destroy sensors first (they hold resources)
-            sensors = actors.filter('sensor.*')
-            print(f"[RELOAD] Stopping and destroying {len(sensors)} sensors...")
-            for sensor in sensors:
-                try:
-                    sensor.stop()
-                    time.sleep(0.01)
-                    sensor.destroy()
-                except Exception as e:
-                    pass
+            leftovers = [a for a in world.get_actors()
+                         if a.type_id.startswith(('sensor.', 'vehicle.', 'walker.', 'controller.'))]
+            if leftovers:
+                print(f"[RELOAD] Destroying {len(leftovers)} leftover actors...")
+                for a in leftovers:
+                    if a.type_id.startswith('sensor.'):
+                        try:
+                            a.stop()
+                        except Exception:
+                            pass
+                client.apply_batch_sync([cmd.DestroyActor(a.id) for a in leftovers], False)
+                world.wait_for_tick(10.0)
 
-            # Destroy vehicles
-            vehicles = actors.filter('vehicle.*')
-            print(f"[RELOAD] Destroying {len(vehicles)} vehicles...")
-            for vehicle in vehicles:
-                try:
-                    vehicle.destroy()
-                except:
-                    pass
-
-            # Destroy pedestrians and controllers
-            walkers = actors.filter('walker.*')
-            print(f"[RELOAD] Destroying {len(walkers)} pedestrians...")
-            for walker in walkers:
-                try:
-                    walker.destroy()
-                except:
-                    pass
-
-            # Wait for destruction to complete
-            time.sleep(2)
-
-            # Force Python garbage collection
-            print("[RELOAD] Running garbage collection...")
             gc.collect()
-            time.sleep(1)
 
-            # Reload the world (this clears CARLA's internal state)
             print("[RELOAD] Reloading world...")
             new_world = client.reload_world()
-            time.sleep(3)
-
-            # Reinitialize traffic manager
-            print("[RELOAD] Reinitializing traffic manager...")
-            new_tm = client.get_trafficmanager(tm_port)
-            new_tm.set_synchronous_mode(False)
-
-            # Ensure async mode
-            settings = new_world.get_settings()
-            settings.synchronous_mode = False
-            settings.fixed_delta_seconds = None
-            new_world.apply_settings(settings)
+            new_world.wait_for_tick(30.0)
 
             print("[RELOAD] ✓ World reload completed!")
             print("=" * 80 + "\n")
-
-            return new_world, new_tm
+            return new_world
 
         except Exception as e:
             print(f"[RELOAD ERROR] World reload failed: {e}")
             import traceback
             traceback.print_exc()
-            # Return original if reload fails
-            return world, client.get_trafficmanager(tm_port)
-
-    # ============================================================================
-    # ★★★ END OF WORLD RELOAD FUNCTION ★★★
-    # ============================================================================
+            return world
 
     if weather_conditions is None:
         weather_conditions = [
@@ -4881,15 +5256,9 @@ def generate_dataset_batch_sequential(
     print(f"[dataset] Weather conditions: {weather_conditions}")
     print(f"[dataset] Videos per weather: {videos_per_weather}")
     print(f"[dataset] Total videos: {len(weather_conditions) * videos_per_weather}")
-    # Connect to CARLA once at the start
+    print(f"[dataset] World reload: {'every %d videos' % reload_every if reload_every > 0 else 'disabled'}")
 
-    # ============================================================================
-    # ★★★ CONNECT TO CARLA - ADD THIS BLOCK ★★★
-    # ============================================================================
     print(f"\n[dataset] Connecting to CARLA at {host}:{port}...")
-    import carla
-    import time
-
     client = carla.Client(host, port)
     client.set_timeout(60.0)
     world = client.get_world()
@@ -4903,14 +5272,12 @@ def generate_dataset_batch_sequential(
     traffic_manager.set_synchronous_mode(False)
 
     print(f"[dataset] ✓ Connected to CARLA successfully\n")
-    # ============================================================================
-    # ★★★ END OF CARLA CONNECTION ★★★
-    # ============================================================================
 
     overall_summary = {
         "generation_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "total_videos_requested": len(weather_conditions) * videos_per_weather,
         "weather_conditions": {},
+        "aborted": False,
         "parameters": {
             "base_duration": base_duration,
             "fps": fps,
@@ -4920,6 +5287,8 @@ def generate_dataset_batch_sequential(
         }
     }
     global_video_counter = 0  # Track total videos across all weather
+    consecutive_failures = 0
+    aborted = False
 
     # Process each weather condition
     for weather_type in weather_conditions:
@@ -4930,30 +5299,19 @@ def generate_dataset_batch_sequential(
         weather_dir = outputs_dir / weather_type
         weather_dir.mkdir(parents=True, exist_ok=True)
 
-        # Storage for combined annotations
-        combined_labels = []
-        combined_metadata = {
-            "weather_type": weather_type,
-            "videos": [],
-            "total_pedestrians": 0,
-            "total_frames": 0,
-            "crossing_statistics": {
-                "total_crossing_instances": 0,
-                "total_non_crossing_instances": 0
-            }
-        }
-
         successful_videos = []
         failed_videos = []
 
         # Generate videos for this weather
         for video_idx in range(videos_per_weather):
+            if aborted:
+                break
             global_video_counter += 1
-
-            # Reload world every 5 videos to prevent resource accumulation
 
             print(f"\n[dataset] === {weather_type.upper()} - Video {video_idx + 1}/{videos_per_weather} ===")
 
+            video_seed = None
+            scenario = None
             try:
                 if ablation_seed is not None:
                     # deterministic per (config,seed,video): same town/traffic across configs
@@ -4963,7 +5321,8 @@ def generate_dataset_batch_sequential(
                     video_seed = random.randint(1, 1000000)
                     video_duration = random.uniform(base_duration * 0.8, base_duration * 1.2)
 
-                # Create scenario
+                # Create scenario (weather is applied by the scenario itself via
+                # weather=..., no need to monkey-patch _setup_weather_and_lighting)
                 scenario = FreeDriveFrontCamScenario(
                     outputs_dir=weather_dir,
                     duration=video_duration,
@@ -4981,18 +5340,9 @@ def generate_dataset_batch_sequential(
                     **scenario_kwargs
                 )
 
-                # Override weather setup to use specific weather
-                original_setup_weather = scenario._setup_weather_and_lighting
-
-                def custom_weather_setup(world):
-                    scenario._set_specific_weather(weather_type)
-
-                scenario._setup_weather_and_lighting = custom_weather_setup
-
                 # Run scenario
                 output_dir = scenario.run()
 
-                # Collect labels from this video
                 video_info = {
                     "video_idx": video_idx + 1,
                     "video_id": scenario.video_id,
@@ -5004,85 +5354,55 @@ def generate_dataset_batch_sequential(
                     "seed": video_seed,
                     "frames": len([f for f in output_dir.glob("*.png")])
                 }
-
-                # Read labels from this video
-                labels_file = output_dir / "labels.json"
-                if labels_file.exists():
-                    with open(labels_file, 'r') as f:
-                        video_labels = json.load(f)
-
-                    # Update video_id and adjust IDs for combined file
-                    for label in video_labels:
-                        label['video_id'] = f"{weather_type}_{video_idx:03d}"
-                        label['global_video_id'] = scenario.video_id
-                        label['weather_type'] = weather_type
-                        label['video_index'] = video_idx
-                        combined_labels.append(label)
-
-                    video_info['label_count'] = len(video_labels)
-                    combined_metadata['total_frames'] += video_info['frames']
-
-                combined_metadata['videos'].append(video_info)
                 successful_videos.append(video_info)
+                consecutive_failures = 0
 
                 print(f"[dataset] ✓ {weather_type} video {video_idx + 1} completed: {scenario.video_id}")
 
-                # ===== ADD THIS SECTION: Better cleanup between videos =====
                 print("[dataset] Cleaning up for next video...")
-
-                # Explicit cleanup
                 del scenario
-
-                # Garbage collection
+                scenario = None
                 gc.collect()
 
-                # Wait longer between videos to let CARLA fully clean up
                 print("[dataset] Waiting for CARLA to stabilize...")
-                time.sleep(20)  # Increased from 2 to 5 seconds
-
-                # ===== END OF CLEANUP SECTION =====
+                time.sleep(5)
 
             except Exception as e:
                 print(f"[dataset] ✗ {weather_type} video {video_idx + 1} failed: {e}")
                 import traceback
-                traceback.print_exc()  # Print full error for debugging
+                traceback.print_exc()
 
                 failed_videos.append({
                     "video_idx": video_idx + 1,
                     "error": str(e),
-                    "seed": video_seed if 'video_seed' in locals() else None
+                    "seed": video_seed,
                 })
-
-                # Cleanup even on failure
-                try:
-                    if 'scenario' in locals():
-                        del scenario
-                except:
-                    pass
-
+                scenario = None
                 gc.collect()
+
+                consecutive_failures += 1
+                if consecutive_failures >= max_consecutive_failures and not _carla_server_alive(host, port):
+                    print(f"[dataset] CARLA server at {host}:{port} is not responding after "
+                          f"{consecutive_failures} consecutive failures - aborting the batch.")
+                    aborted = True
+                    break
+
                 time.sleep(10)  # Wait before next attempt
                 continue
 
-            # ★★★ ADD RELOAD HERE - AFTER TRY/EXCEPT ★★★
-            if global_video_counter % 1 == 0 and global_video_counter < len(weather_conditions) * videos_per_weather:
+            if (reload_every > 0 and global_video_counter % reload_every == 0
+                    and global_video_counter < len(weather_conditions) * videos_per_weather):
                 print(f"\n{'#' * 80}")
-                print(f"[RELOAD] === PERIODIC WORLD RELOAD ===")
-                print(f"[RELOAD] Completed {global_video_counter} videos")
-                print(f"[RELOAD] Reloading to prevent memory exhaustion...")
+                print(f"[RELOAD] === PERIODIC WORLD RELOAD === (after {global_video_counter} videos)")
                 print(f"{'#' * 80}\n")
+                world = reload_world_safely(client, tm_port)
+                time.sleep(5)
 
-                world, traffic_manager = reload_world_safely(client, world, tm_port)
-
-                print("[RELOAD] Waiting 5 seconds for world to stabilize...")
-                time.sleep(10)
-                print("[RELOAD] Ready for next batch!\n")
-
-        # Calculate statistics for this weather
+        # Combined annotations for this weather from every complete clip on disk
+        combined_labels, combined_metadata = _collect_weather_clips(weather_dir, weather_type)
         weather_stats = _calculate_weather_statistics(combined_labels)
         combined_metadata.update(weather_stats)
 
-        # Save combined annotations for this weather
         if combined_labels:
             _save_combined_annotations(
                 weather_dir,
@@ -5097,6 +5417,7 @@ def generate_dataset_batch_sequential(
             "successful": len(successful_videos),
             "failed": len(failed_videos),
             "success_rate": len(successful_videos) / videos_per_weather * 100 if videos_per_weather > 0 else 0,
+            "complete_clips_on_disk": len(combined_metadata["videos"]),
             "successful_videos": successful_videos,
             "failed_videos": failed_videos,
             "statistics": weather_stats
@@ -5109,8 +5430,14 @@ def generate_dataset_batch_sequential(
         with open(weather_summary_file, 'w') as f:
             json.dump(weather_summary, f, indent=2, default=str)
 
-        print(f"\n[dataset] {weather_type.upper()} complete: {len(successful_videos)}/{videos_per_weather} successful")
+        print(f"\n[dataset] {weather_type.upper()} complete: {len(successful_videos)}/{videos_per_weather} successful "
+              f"({len(combined_metadata['videos'])} complete clips on disk)")
         print(f"[dataset] Combined annotations saved to: {weather_dir}")
+
+        if aborted:
+            break
+
+    overall_summary['aborted'] = aborted
 
     # Save overall summary
     overall_summary['total_successful'] = sum(
@@ -5156,8 +5483,13 @@ def generate_dataset_batch_sequential(
         "weather_breakdown": {}
     }
 
-    # Collect all labels from all weather conditions
-    for weather_type in weather_conditions:
+    # Collect all labels from all weather conditions present on disk (each
+    # top-up job usually runs a single weather; iterating only this run's
+    # weather list overwrote ALL_WEATHER_* with that one weather).
+    all_weathers = sorted(p.parent.name for p in outputs_dir.glob("*/*_combined_labels.json")
+                          if p.name == f"{p.parent.name}_combined_labels.json")
+    global_metadata['weather_conditions'] = all_weathers
+    for weather_type in all_weathers:
         weather_dir = outputs_dir / weather_type
         weather_json = weather_dir / f"{weather_type}_combined_labels.json"
 
@@ -5207,7 +5539,9 @@ def generate_dataset_batch_sequential(
                 'frame_id', 'pedestrian_id',
                 'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                 'crossing', 'crossing_point',
-                'behavior_type', 'distance_to_ego', 'visible'
+                'behavior_type', 'distance_to_ego', 'visible',
+                'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                'visible_px', 'visibility_ratio'
             ]
 
             # Add skeleton keypoint headers
@@ -5230,7 +5564,10 @@ def generate_dataset_batch_sequential(
                     label['crossing_point'],
                     label['behavior_type'],
                     round(label['distance_to_ego'], 2),
-                    label['visible']
+                    label['visible'],
+                    *(label.get('bbox_visible') or ['', '', '', '']),
+                    label.get('visible_px', -1),
+                    label.get('visibility_ratio', -1.0)
                 ]
 
                 row.extend(label['skeleton_keypoints'])
@@ -5245,7 +5582,7 @@ def generate_dataset_batch_sequential(
     print(f"[dataset] Total labels: {global_metadata['total_labels']}")
     print(f"[dataset] Unique pedestrians: {global_stats.get('unique_pedestrians', 0)}")
     print(f"[dataset] Crossing percentage: {global_stats.get('crossing_percentage', 0):.1f}%")
-    print(f"[dataset] Weather conditions: {len(weather_conditions)}")
+    print(f"[dataset] Weather conditions: {len(all_weathers)}")
 
     for weather_type, stats in global_metadata['weather_breakdown'].items():
         print(
@@ -5344,7 +5681,9 @@ def _save_combined_annotations(
                 'frame_id', 'pedestrian_id',
                 'bbox_x_min', 'bbox_y_min', 'bbox_x_max', 'bbox_y_max',
                 'crossing', 'crossing_point',
-                'behavior_type', 'distance_to_ego', 'visible'
+                'behavior_type', 'distance_to_ego', 'visible',
+                'bbox_vis_x_min', 'bbox_vis_y_min', 'bbox_vis_x_max', 'bbox_vis_y_max',
+                'visible_px', 'visibility_ratio'
             ]
 
             # Add skeleton keypoint headers
@@ -5367,7 +5706,10 @@ def _save_combined_annotations(
                     label['crossing_point'],
                     label['behavior_type'],
                     round(label['distance_to_ego'], 2),
-                    label['visible']
+                    label['visible'],
+                    *(label.get('bbox_visible') or ['', '', '', '']),
+                    label.get('visible_px', -1),
+                    label.get('visibility_ratio', -1.0)
                 ]
 
                 row.extend(label['skeleton_keypoints'])
@@ -5386,42 +5728,3 @@ def _save_combined_annotations(
     print(f"  - Total labels: {len(labels)}")
     print(f"  - Unique pedestrians: {metadata.get('unique_pedestrians', 0)}")
     print(f"  - Crossing rate: {metadata.get('crossing_percentage', 0):.1f}%")
-
-
-def scenarios_generate_command(**kwargs):
-    """Command line interface for generating scenarios"""
-    scenario_type = kwargs.get("type")
-    if scenario_type != "free_drive_front_cam_v2":
-        raise SystemExit(f"Unknown scenario type: {scenario_type}")
-
-    num_videos = kwargs.get("num_videos", 1)
-
-    if num_videos > 1:
-        summary = generate_dataset_batch(
-            outputs_dir=Path(kwargs["outputs_dir"]),
-            num_videos=num_videos,
-            base_duration=kwargs["duration"],
-            fps=kwargs["fps"],
-            width=kwargs.get("width", 1280),
-            height=kwargs.get("height", 720),
-            fov=kwargs.get("fov", 90.0),
-            host=kwargs["host"],
-            port=kwargs["port"],
-            tm_port=kwargs["tm_port"]
-        )
-
-        print(f"[scenarios] Batch complete! Generated {summary['successful']} videos")
-
-    else:
-        kwargs.setdefault('num_other_vehicles', None)
-        kwargs.setdefault('sudden_crossing_ratio', 0.3)
-        kwargs.setdefault('jaywalking_ratio', 0.2)
-        kwargs.setdefault('distracted_ped_ratio', 0.1)
-        kwargs.setdefault('randomize_everything', True)
-
-        scenario = FreeDriveFrontCamScenario(**kwargs)
-        out_dir = scenario.run()
-
-        print(f"[scenarios] Complete! Output: {out_dir}")
-        print(f"[scenarios] Video: {out_dir}/front_cam_{kwargs['fps']}fps.mp4")
-        print(f"[scenarios] Labels: {out_dir}/labels.json, {out_dir}/labels.csv")

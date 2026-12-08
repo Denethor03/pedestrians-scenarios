@@ -3,11 +3,11 @@
 Fixed cli.py for the pedestrians_scenarios module.
 This should replace the content in pedestrians_scenarios/scenarios/cli.py
 """
-
+import inspect
 from pathlib import Path
 
 # Updated imports - use relative imports since enhanced_dataset_generator is in same directory
-from .free_drive_front_cam_v2 import (
+from .free_drive_front_cam_v2_revision import (
     FreeDriveFrontCamScenario,
     generate_dataset_batch_sequential
 )
@@ -22,10 +22,46 @@ def add_common_subcommand_args(parser):
     pass
 
 
+# Scenario options that are forwarded unchanged to FreeDriveFrontCamScenario in
+# batch/dataset mode. Previously only crossing_ratio/num_pedestrians/layers were
+# forwarded, so e.g. --sudden_crossing_ratio, --jaywalking_ratio,
+# --num_other_vehicles, --ego_slowdown_pct or --vehicle_id were silently ignored.
+_FORWARDED_SCENARIO_ARGS = (
+    "vehicle_id", "ego_slowdown_pct", "num_other_vehicles", "num_pedestrians",
+    "crossing_ratio", "ped_speed_min", "ped_speed_max",
+    "sudden_crossing_ratio", "jaywalking_ratio", "distracted_ped_ratio",
+    "ped_mu_speed", "ped_sigma_speed", "ped_start_delay_mu", "ped_start_delay_sigma",
+    "ped_ttc_uniform_min", "ped_ttc_uniform_max", "ped_safety_buffer_min",
+    "ped_safety_buffer_max", "ped_max_wait_min", "ped_max_wait_max",
+    "ped_cross_width_min", "ped_cross_width_max",
+    "enable_lidar", "enable_dvs", "enable_emergency_scenarios",
+    "min_visible_px", "min_visible_ratio", "save_instance_segmentation",
+)
+
+
+def _batch_scenario_kwargs(kwargs):
+    out = {k: kwargs[k] for k in _FORWARDED_SCENARIO_ARGS if k in kwargs}
+    out.update(
+        enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
+        enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
+        enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
+        enable_layer4_groups=bool(kwargs.get("layer4", 1)),
+        reload_every=kwargs.get("reload_every", 0),
+        occlusion_aware_visibility=not kwargs.get("no_occlusion_check", False),
+    )
+    return out
+
+
+def _exit_if_aborted(summary):
+    # Non-zero exit so a job script can restart CARLA and run a top-up.
+    if summary.get("aborted"):
+        raise SystemExit(3)
+
+
 def scenarios_generate_command(**kwargs):
     """Command line interface for generating scenarios - FIXED VERSION"""
     scenario_type = kwargs.get("type")
-    if scenario_type != "free_drive_front_cam_v2":
+    if scenario_type != "free_drive_front_cam_v2_revision":
         raise SystemExit(f"Unknown scenario type: {scenario_type}")
 
     # Check if we're in dataset mode
@@ -46,7 +82,7 @@ def scenarios_generate_command(**kwargs):
                 "rainy_sunset",
                 "night_clear",
                 "night_rainy",
-                "night_foggy"
+                "night_foggy",
                 "wet_noon",
                 "dawn"
             ]
@@ -74,7 +110,7 @@ def scenarios_generate_command(**kwargs):
         print(f"{'=' * 80}\n")
 
         # Confirm with user for large datasets
-        if total_videos > 50:
+        if total_videos > 50 and not kwargs.get("yes", False):
             response = input(f"This will generate {total_videos} videos. Continue? (y/n): ")
             if response.lower() != 'y':
                 print("[CLI] Dataset generation cancelled.")
@@ -94,15 +130,18 @@ def scenarios_generate_command(**kwargs):
             host=kwargs.get("host", "localhost"),
             port=kwargs.get("port", 2000),
             tm_port=kwargs.get("tm_port", 8000),
-            enable_lidar=kwargs.get("enable_lidar", False),
-            enable_dvs=kwargs.get("enable_dvs", False),
-            enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False)
+            # ----- forwarded to the scenario via **scenario_kwargs -----
+            **_batch_scenario_kwargs(kwargs),
+            # ----- ablation reproducibility (seed + fixed town) -----
+            ablation_seed=kwargs.get("seed", None),
+            ablation_town=(kwargs.get("town") if kwargs.get("town") not in (None, "RANDOM") else None),
         )
 
         print(f"\n[CLI] Dataset generation complete!")
         print(f"[CLI] Total successful videos: {summary['total_successful']}")
         print(f"[CLI] Success rate: {summary.get('overall_success_rate', 0):.1f}%")
         print(f"[CLI] Output directory: {kwargs['outputs_dir']}")
+        _exit_if_aborted(summary)
 
     else:
         # Check if this is the old-style batch generation
@@ -112,7 +151,7 @@ def scenarios_generate_command(**kwargs):
         # Check if batch generation is requested (backwards compatibility)
         if num_videos > 1 or videos_per_weather > 1:
             # Weather conditions to generate
-            weather_conditions = kwargs.get("weather_conditions", [
+            weather_conditions = kwargs.get("weather_conditions") or [
                 "clear_noon",
                 "cloudy_noon",
                 "heavy_rain_noon",
@@ -122,10 +161,10 @@ def scenarios_generate_command(**kwargs):
                 "rainy_sunset",
                 "night_clear",
                 "night_rainy",
-                "night_foggy"
+                "night_foggy",
                 "wet_noon",
                 "dawn"
-            ])
+            ]
 
             # Convert single string to list if needed
             if isinstance(weather_conditions, str):
@@ -143,28 +182,77 @@ def scenarios_generate_command(**kwargs):
                 host=kwargs["host"],
                 port=kwargs["port"],
                 tm_port=kwargs["tm_port"],
-                enable_lidar=kwargs.get("enable_lidar", True),
-                enable_dvs=kwargs.get("enable_dvs", True),
-                enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False)
+                # ----- forwarded to the scenario via **scenario_kwargs -----
+                **_batch_scenario_kwargs(kwargs),
+                # ----- ablation reproducibility (seed + fixed town) -----
+                ablation_seed=kwargs.get("seed", None),
+                ablation_town=(kwargs.get("town") if kwargs.get("town") not in (None, "RANDOM") else None),
             )
 
             print(f"\n[scenarios] Batch complete!")
             print(
                 f"[scenarios] Generated {summary['total_successful']} videos across {len(weather_conditions)} weather conditions")
+            _exit_if_aborted(summary)
+
 
         else:
-            # Single video generation
-            kwargs.setdefault('num_other_vehicles', None)
-            kwargs.setdefault('sudden_crossing_ratio', 0.3)
-            kwargs.setdefault('jaywalking_ratio', 0.2)
-            kwargs.setdefault('distracted_ped_ratio', 0.1)
-            kwargs.setdefault('randomize_everything', True)
 
-            scenario = FreeDriveFrontCamScenario(**kwargs)
+            # Single video generation.
+
+            # kwargs carries CLI-only keys (type, loglevel, num_videos,
+
+            # videos_per_weather, weather_conditions, dataset_mode, towns) that
+
+            # the scenario constructor does not accept, and the layer gates need
+
+            # remapping (layer1 -> enable_layer1_allocation). Build a filtered
+
+            # kwargs dict so no unexpected keyword reaches __init__.
+
+            ctor_params = set(
+
+                inspect.signature(FreeDriveFrontCamScenario.__init__).parameters
+
+            ) - {"self"}
+
+            ctor_kwargs = {k: v for k, v in kwargs.items() if k in ctor_params}
+
+            # Map the four-layer gate flags (int 0/1 -> bool).
+
+            ctor_kwargs["enable_layer1_allocation"] = bool(kwargs.get("layer1", 1))
+
+            ctor_kwargs["enable_layer2_behavior"] = bool(kwargs.get("layer2", 1))
+
+            ctor_kwargs["enable_layer3_jaywalkers"] = bool(kwargs.get("layer3", 1))
+
+            ctor_kwargs["enable_layer4_groups"] = bool(kwargs.get("layer4", 1))
+
+            ctor_kwargs["occlusion_aware_visibility"] = not kwargs.get("no_occlusion_check", False)
+
+            # Constructor takes a single weather string; CLI supplies a list.
+
+            _wc = kwargs.get("weather_conditions")
+
+            if isinstance(_wc, (list, tuple)) and _wc:
+
+                ctor_kwargs["weather"] = _wc[0]
+
+            elif isinstance(_wc, str):
+
+                ctor_kwargs["weather"] = _wc
+
+            ctor_kwargs.setdefault("num_other_vehicles", None)
+
+            ctor_kwargs.setdefault("randomize_everything", True)
+
+            scenario = FreeDriveFrontCamScenario(**ctor_kwargs)
+
             out_dir = scenario.run()
 
             print(f"[scenarios] Complete! Output: {out_dir}")
+
             print(f"[scenarios] Video: {out_dir}/front_cam_{kwargs['fps']}fps.mp4")
+
             print(f"[scenarios] Labels: {out_dir}/labels.json, {out_dir}/labels.csv")
 
 
@@ -193,7 +281,7 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--type",
         required=True,
-        choices=["free_drive_front_cam_v2"],
+        choices=["free_drive_front_cam_v2_revision"],
         help="Scenario generator type.",
     )
     parser_generate.add_argument(
@@ -219,7 +307,7 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--videos_per_weather",
         type=int,
-        default=20,
+        default=1,
         help="Number of videos to generate per weather condition (for batch generation)."
     )
     parser_generate.add_argument(
@@ -234,6 +322,18 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         "--dataset_mode",
         action="store_true",
         help="Enable enhanced dataset generation mode with town/weather organization and consolidated annotations."
+    )
+    parser_generate.add_argument(
+        "--reload_every",
+        type=int,
+        default=0,
+        help="Call client.reload_world() after every N videos (0 = never). Each video already "
+             "loads a (random) town; reloading after every video crashed the CARLA server."
+    )
+    parser_generate.add_argument(
+        "--yes",
+        action="store_true",
+        help="Skip the confirmation prompt for large dataset runs."
     )
     parser_generate.add_argument(
         "--towns",
@@ -265,8 +365,8 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--ego_slowdown_pct",
         type=float,
-        default=70.0,
-        help="Percentage to reduce ego speed relative to speed limit.",
+        default=None,
+        help="Percentage to reduce ego speed relative to speed limit (default: random 15-35).",
     )
 
     # === TRAFFIC OPTIONS ===
@@ -295,20 +395,21 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--sudden_crossing_ratio",
         type=float,
-        default=0.3,
-        help="Fraction of pedestrians that will suddenly cross the road (0.0-1.0)."
+        default=None,
+        help="Layer 2: fraction of potential crossers that cross suddenly (default 0.25)."
     )
     parser_generate.add_argument(
         "--jaywalking_ratio",
         type=float,
-        default=0.2,
-        help="Fraction of pedestrians that will jaywalk (0.0-1.0)."
+        default=None,
+        help="Layer 2: fraction of potential crossers that jaywalk (default 0.25). "
+             "The rest (1 - sudden - jaywalking) are normal crossers."
     )
     parser_generate.add_argument(
         "--distracted_ped_ratio",
         type=float,
-        default=0.1,
-        help="Fraction of pedestrians that will act distracted (0.0-1.0)."
+        default=None,
+        help="Fraction of non-crossing pedestrians tagged 'distracted' (default 0.5)."
     )
 
     # === ADVANCED PEDESTRIAN BEHAVIOR OPTIONS ===
@@ -351,6 +452,27 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         help="Enable DVS (Dynamic Vision Sensor) camera recording."
     )
 
+    # === VISIBILITY (from the camera's point of view) ===
+    parser_generate.add_argument(
+        "--no_occlusion_check",
+        action="store_true",
+        default=False,
+        help="Disable the instance-segmentation camera and fall back to the old geometric "
+             "visibility heuristic (labels pedestrians hidden behind buildings/vehicles)."
+    )
+    parser_generate.add_argument(
+        "--min_visible_px", type=int, default=30,
+        help="A pedestrian is labelled only if at least this many of its pixels are seen by the camera."
+    )
+    parser_generate.add_argument(
+        "--min_visible_ratio", type=float, default=0.05,
+        help="...and those pixels cover at least this fraction of its projected 3D box."
+    )
+    parser_generate.add_argument(
+        "--save_instance_segmentation", action="store_true", default=False,
+        help="Also save the instance segmentation frames (<clip>/instance_segmentation/*.png)."
+    )
+
     # === EMERGENCY SCENARIOS ===
     parser_generate.add_argument(
         "--enable_emergency_scenarios",
@@ -358,6 +480,17 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         default=False,
         help="Enable emergency/corner case scenarios (child chasing ball, jaywalking, etc.)."
     )
+
+    # === FOUR-LAYER CROSSING-RATE ENGINEERING (ABLATION) ===
+    # 1 = layer ON, 0 = layer OFF. Baseline (native ~9%) = all zero + crossing_ratio 0.
+    parser_generate.add_argument("--layer1", type=int, default=1, choices=[0, 1],
+                                 help="Layer 1: crosser allocation at spawn (uses --crossing_ratio).")
+    parser_generate.add_argument("--layer2", type=int, default=1, choices=[0, 1],
+                                 help="Layer 2: normal/sudden/jaywalk behaviour-type split among crossers.")
+    parser_generate.add_argument("--layer3", type=int, default=1, choices=[0, 1],
+                                 help="Layer 3: mid-road jaywalker injection (±1.5 m in the driving lane).")
+    parser_generate.add_argument("--layer4", type=int, default=1, choices=[0, 1],
+                                 help="Layer 4: group crossing formation (leader-synchronised).")
 
     return subparsers
 

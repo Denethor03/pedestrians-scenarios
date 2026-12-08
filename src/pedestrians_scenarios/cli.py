@@ -10,7 +10,7 @@ except ImportError:
 
 from pedestrians_scenarios import __version__
 from pedestrians_scenarios.datasets.cli import add_datasets_cli_args
-
+from pedestrians_scenarios.scenarios.cli import add_scenarios_cli_args
 
 # ---- CLI ----
 # The functions defined in this section are wrappers around the main Python
@@ -80,7 +80,7 @@ def main(args):
 
     # subcommands
     add_datasets_cli_args(subparsers, add_common_subcommand_args)
-
+    add_scenarios_cli_args(subparsers, add_common_subcommand_args)
     args = parser.parse_args(args)
     kwargs = vars(args)
     setup_logging(args.loglevel)

@@ -23,9 +23,13 @@ try:
         generator.generate()
 
 except ModuleNotFoundError as e:
+    # `e` is unbound once the except block ends, so keep a reference for the
+    # closure below (raising "from e" used to fail with NameError).
+    _carla_import_error = e
+
     def add_cli_args(parser):
         return parser
 
     def command(**kwargs):
         raise NotImplementedError(
-            "This command is only available when `carla` package is installed.") from e
+            "This command is only available when `carla` package is installed.") from _carla_import_error

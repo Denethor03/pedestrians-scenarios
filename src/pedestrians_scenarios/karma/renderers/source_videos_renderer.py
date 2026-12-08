@@ -155,7 +155,7 @@ class SourceVideosRenderer(Renderer):
                 canvas, bbox, (canvas_x_shift-frame_x_min, canvas_y_shift-frame_y_min))
 
         if labels is not None:
-            SourceVideosRenderer.overlay_labels(
+            SourceVideosRenderer.draw_labels(
                 canvas, labels)
 
         return canvas
@@ -197,7 +197,7 @@ class SourceVideosRenderer(Renderer):
         )
 
     @staticmethod
-    def overlay_labels(canvas, labels):
+    def draw_labels(canvas, labels):
         img, draw, end = SourceVideosRenderer.get_img_draw(canvas)
 
         text_to_draw = '\n'.join([f'{k}: {v}' for k, v in labels.items()])

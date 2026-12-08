@@ -74,7 +74,7 @@ class Generator(object):
         for i, camera in enumerate(camera_position_distributions):
             if len(camera) != 3:
                 raise ValueError(
-                    f'Camera position distribution {i} should have exactly 3 elements (for x,y,z), got {len(distribution)}')
+                    f'Camera position distribution {i} should have exactly 3 elements (for x,y,z), got {len(camera)}')
             camera_distributions = []
             for distribution in camera:
                 if isinstance(distribution, StandardDistribution):
