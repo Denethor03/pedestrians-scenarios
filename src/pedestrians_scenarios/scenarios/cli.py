@@ -22,6 +22,40 @@ def add_common_subcommand_args(parser):
     pass
 
 
+# Scenario options that are forwarded unchanged to FreeDriveFrontCamScenario in
+# batch/dataset mode. Previously only crossing_ratio/num_pedestrians/layers were
+# forwarded, so e.g. --sudden_crossing_ratio, --jaywalking_ratio,
+# --num_other_vehicles, --ego_slowdown_pct or --vehicle_id were silently ignored.
+_FORWARDED_SCENARIO_ARGS = (
+    "vehicle_id", "ego_slowdown_pct", "num_other_vehicles", "num_pedestrians",
+    "crossing_ratio", "ped_speed_min", "ped_speed_max",
+    "sudden_crossing_ratio", "jaywalking_ratio", "distracted_ped_ratio",
+    "ped_mu_speed", "ped_sigma_speed", "ped_start_delay_mu", "ped_start_delay_sigma",
+    "ped_ttc_uniform_min", "ped_ttc_uniform_max", "ped_safety_buffer_min",
+    "ped_safety_buffer_max", "ped_max_wait_min", "ped_max_wait_max",
+    "ped_cross_width_min", "ped_cross_width_max",
+    "enable_lidar", "enable_dvs", "enable_emergency_scenarios",
+)
+
+
+def _batch_scenario_kwargs(kwargs):
+    out = {k: kwargs[k] for k in _FORWARDED_SCENARIO_ARGS if k in kwargs}
+    out.update(
+        enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
+        enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
+        enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
+        enable_layer4_groups=bool(kwargs.get("layer4", 1)),
+        reload_every=kwargs.get("reload_every", 0),
+    )
+    return out
+
+
+def _exit_if_aborted(summary):
+    # Non-zero exit so a job script can restart CARLA and run a top-up.
+    if summary.get("aborted"):
+        raise SystemExit(3)
+
+
 def scenarios_generate_command(**kwargs):
     """Command line interface for generating scenarios - FIXED VERSION"""
     scenario_type = kwargs.get("type")
@@ -94,16 +128,8 @@ def scenarios_generate_command(**kwargs):
             host=kwargs.get("host", "localhost"),
             port=kwargs.get("port", 2000),
             tm_port=kwargs.get("tm_port", 8000),
-            enable_lidar=kwargs.get("enable_lidar", False),
-            enable_dvs=kwargs.get("enable_dvs", False),
-            enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False),
             # ----- forwarded to the scenario via **scenario_kwargs -----
-            crossing_ratio=kwargs.get("crossing_ratio", 0.5),
-            num_pedestrians=kwargs.get("num_pedestrians", None),
-            enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
-            enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
-            enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
-            enable_layer4_groups=bool(kwargs.get("layer4", 1)),
+            **_batch_scenario_kwargs(kwargs),
             # ----- ablation reproducibility (seed + fixed town) -----
             ablation_seed=kwargs.get("seed", None),
             ablation_town=(kwargs.get("town") if kwargs.get("town") not in (None, "RANDOM") else None),
@@ -113,6 +139,7 @@ def scenarios_generate_command(**kwargs):
         print(f"[CLI] Total successful videos: {summary['total_successful']}")
         print(f"[CLI] Success rate: {summary.get('overall_success_rate', 0):.1f}%")
         print(f"[CLI] Output directory: {kwargs['outputs_dir']}")
+        _exit_if_aborted(summary)
 
     else:
         # Check if this is the old-style batch generation
@@ -122,7 +149,7 @@ def scenarios_generate_command(**kwargs):
         # Check if batch generation is requested (backwards compatibility)
         if num_videos > 1 or videos_per_weather > 1:
             # Weather conditions to generate
-            weather_conditions = kwargs.get("weather_conditions", [
+            weather_conditions = kwargs.get("weather_conditions") or [
                 "clear_noon",
                 "cloudy_noon",
                 "heavy_rain_noon",
@@ -132,10 +159,10 @@ def scenarios_generate_command(**kwargs):
                 "rainy_sunset",
                 "night_clear",
                 "night_rainy",
-                "night_foggy"
+                "night_foggy",
                 "wet_noon",
                 "dawn"
-            ])
+            ]
 
             # Convert single string to list if needed
             if isinstance(weather_conditions, str):
@@ -153,21 +180,17 @@ def scenarios_generate_command(**kwargs):
                 host=kwargs["host"],
                 port=kwargs["port"],
                 tm_port=kwargs["tm_port"],
-                enable_lidar=kwargs.get("enable_lidar", True),
-                enable_dvs=kwargs.get("enable_dvs", True),
-                enable_emergency_scenarios=kwargs.get("enable_emergency_scenarios", False),
                 # ----- forwarded to the scenario via **scenario_kwargs -----
-                crossing_ratio=kwargs.get("crossing_ratio", 0.5),
-                num_pedestrians=kwargs.get("num_pedestrians", None),
-                enable_layer1_allocation=bool(kwargs.get("layer1", 1)),
-                enable_layer2_behavior=bool(kwargs.get("layer2", 1)),
-                enable_layer3_jaywalkers=bool(kwargs.get("layer3", 1)),
-                enable_layer4_groups=bool(kwargs.get("layer4", 1)),
+                **_batch_scenario_kwargs(kwargs),
+                # ----- ablation reproducibility (seed + fixed town) -----
+                ablation_seed=kwargs.get("seed", None),
+                ablation_town=(kwargs.get("town") if kwargs.get("town") not in (None, "RANDOM") else None),
             )
 
             print(f"\n[scenarios] Batch complete!")
             print(
                 f"[scenarios] Generated {summary['total_successful']} videos across {len(weather_conditions)} weather conditions")
+            _exit_if_aborted(summary)
 
 
         else:
@@ -297,6 +320,13 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
         help="Enable enhanced dataset generation mode with town/weather organization and consolidated annotations."
     )
     parser_generate.add_argument(
+        "--reload_every",
+        type=int,
+        default=0,
+        help="Call client.reload_world() after every N videos (0 = never). Each video already "
+             "loads a (random) town; reloading after every video crashed the CARLA server."
+    )
+    parser_generate.add_argument(
         "--yes",
         action="store_true",
         help="Skip the confirmation prompt for large dataset runs."
@@ -331,8 +361,8 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--ego_slowdown_pct",
         type=float,
-        default=70.0,
-        help="Percentage to reduce ego speed relative to speed limit.",
+        default=None,
+        help="Percentage to reduce ego speed relative to speed limit (default: random 15-35).",
     )
 
     # === TRAFFIC OPTIONS ===
@@ -361,20 +391,21 @@ def register_scenarios_command(command_subparsers, add_common_args_func=None):
     parser_generate.add_argument(
         "--sudden_crossing_ratio",
         type=float,
-        default=0.3,
-        help="Fraction of pedestrians that will suddenly cross the road (0.0-1.0)."
+        default=None,
+        help="Layer 2: fraction of potential crossers that cross suddenly (default 0.25)."
     )
     parser_generate.add_argument(
         "--jaywalking_ratio",
         type=float,
-        default=0.2,
-        help="Fraction of pedestrians that will jaywalk (0.0-1.0)."
+        default=None,
+        help="Layer 2: fraction of potential crossers that jaywalk (default 0.25). "
+             "The rest (1 - sudden - jaywalking) are normal crossers."
     )
     parser_generate.add_argument(
         "--distracted_ped_ratio",
         type=float,
-        default=0.1,
-        help="Fraction of pedestrians that will act distracted (0.0-1.0)."
+        default=None,
+        help="Fraction of non-crossing pedestrians tagged 'distracted' (default 0.5)."
     )
 
     # === ADVANCED PEDESTRIAN BEHAVIOR OPTIONS ===
